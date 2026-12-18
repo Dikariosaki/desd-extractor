@@ -1,0 +1,34 @@
+# Opcional: copiar como %LOCALAPPDATA%\desd-extractor\config.toml (la interfaz tambien lo crea al guardar).
+
+# Servidor y recursos compartidos: se escanean TODOS a la vez.
+network_host = '\\servidor'
+shares = ["digitalizacion_g1", "digitalizacion_g2", "digitalizacion_g3", "digitalizacion_g4"]
+# network_root = '\\servidor\digitalizacion_g1'   # ruta unica (compatibilidad; se ignora si hay host + shares)
+
+target_folder = "PGNDDHH"
+max_depth = 4
+box_regex = '^[A-Za-z]\d{4,9}$'
+scan_threads = 16
+pdf_threads = 64
+skip_statuses = ["UPLOADING", "RUNNING", "PENDING"]
+skip_sampled = true
+
+[agent]
+interval_minutes = 10     # cada cuanto revisa el NAS
+settle_seconds = 60       # ignora PDFs modificados hace menos de esto (copias a medias)
+max_deactivate_pct = 20   # si desaparece mas de este % de un recurso, no desactiva nada y avisa
+
+[anomalies]
+enabled = true
+expected_target_depth = 1   # 1 = recurso\USUARIO\PGNDDHH (la carpeta objetivo cuelga del usuario)
+fuzzy_distance = 2          # letras de diferencia para considerar "PGNDHH" un PGNDDHH mal escrito
+ignore_files = ["Thumbs.db", "desktop.ini"]
+count_cap = 5000
+
+[sql]
+host = "servidor-sql"
+port = 1433
+database = "Desd_app"
+user = "USUARIO_SQL"   # el agente usa este usuario; su clave va al Credential Manager, no aqui
+encrypt = true
+trust_cert = true

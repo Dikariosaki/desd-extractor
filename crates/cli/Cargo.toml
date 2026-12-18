@@ -1,0 +1,9 @@
+[package]
+name = "desd-extractor-cli"
+version.workspace = true
+edition = "2024"
+
+[dependencies]
+anyhow = "1.0.105"
+clap = { version = "4.6.10", features = ["derive"] }
+desd_core = { path = "../core" }

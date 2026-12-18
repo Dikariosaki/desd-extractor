@@ -1,0 +1,17 @@
+[package]
+name = "desd-agent"
+version.workspace = true
+edition = "2024"
+
+[dependencies]
+anyhow = "1.0.105"
+chrono = "0.4"
+clap = { version = "4.6.10", features = ["derive"] }
+ctrlc = "3"
+desd_core = { path = "../core" }
+keyring = { version = "3", default-features = false, features = ["windows-native"] }
+rpassword = "7"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+windows-service = "0.8"
+windows-sys = { version = "0.59", features = ["Win32_Foundation", "Win32_Security", "Win32_System_Threading"] }

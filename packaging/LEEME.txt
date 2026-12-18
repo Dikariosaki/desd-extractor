@@ -1,0 +1,90 @@
+DESD Extractor
+==============
+
+Cuenta los PDFs y las paginas de cada caja (carpeta tipo N2205) dentro de la ruta de red,
+detecta todo lo que se sale de la estructura esperada y mantiene al dia las tablas NAS_BOX / NAS_FILE
+de SQL Server mediante un agente. Estructura esperada:  recurso\USUARIO\PGNDDHH\CAJA\*.pdf
+
+REQUISITOS
+- Windows 10/11 de 64 bits. No necesita instalacion ni Rust.
+- Acceso de red (SMB) a la carpeta compartida con las credenciales de Windows.
+- Para SQL Server: un usuario con permisos sobre la base de DESD.
+
+USO
+1. Ejecuta DESD-Extractor.exe (doble clic).
+2. Pestana "Configuracion": servidor y recursos (ej. \\servidor y digitalizacion_g1..g4) o una ruta unica,
+   carpeta de cajas (PGNDDHH), patron de caja, servidor SQL, puerto y base de datos.
+   Pulsa "Guardar configuracion". Usa "Probar acceso a la ruta" y "Probar conexion SQL..." para comprobarlo.
+3. Pestana "Escaneo": "Iniciar escaneo". Recorre toda la ruta; no necesita archivo de entrada.
+4. Pestana "Traza": revisa cajas, PDFs, paginas, errores y duplicadas.
+5. Pestana "Anomalias": todo lo que esta MAL (ver abajo).
+6. Pestanas "Revision", "Aplicar" e "Historial": comparan con result_status y, solo si lo pides y escribes
+   APLICAR, escriben total_files / total_items_expected (con ANTES/DESPUES y posibilidad de revertir).
+
+ANOMALIAS (pestana "Anomalias", CLI: desd-extractor-cli anomalies [--agent] [--csv ruta])
+Se detectan en cada escaneo; lo corregido pasa a "resuelta" (queda el historial). Nunca se renombra ni se
+mueve nada en la red: solo se informa. Si el nombre es casi correcto se propone el correcto (Sugerencia).
+  CAJA_NOMBRE_MAL      carpeta en PGNDDHH que se parece a una caja: N-2205, N 2205, n2205, N2205 copia, N22O5
+  NOMBRE_PGNDDHH_MAL   carpeta parecida a PGNDDHH (PGNDHH, PGNDDHH_...); sus cajas NO se cuentan
+  CARPETA_FUERA_PATRON carpeta en PGNDDHH que no es una caja
+  CAJA_DUPLICADA       la misma caja en mas de una ruta
+  PDF_ILEGIBLE / PDF_SIN_PAGINAS   PDF que no se pudo leer o con 0 paginas
+  SIN_PGNDDHH          usuario sin carpeta PGNDDHH
+  NIVEL_EXTRA          PGNDDHH a otro nivel, o subcarpeta dentro de una caja
+  CAJA_VACIA / CARPETA_VACIA       sin PDFs / sin ninguna entrada
+  PDF_SUELTO           PDF fuera de una caja
+  ARCHIVO_NO_PDF       archivos que no son PDF dentro de una caja (Thumbs.db y desktop.ini se ignoran)
+  NOMBRE_MAYUSCULAS    pgnddhh / n2205 con otra capitalizacion
+La pestana permite filtrar por tipo, gravedad, recurso y texto, abrir la carpeta, copiar la ruta y
+exportar a CSV (separador ;, abre bien en Excel). Origen: ultimo escaneo de la app o el del agente.
+Reglas en config.toml, seccion [anomalies] (ver config.ejemplo.toml).
+
+DONDE SE GUARDA TODO
+- %LOCALAPPDATA%\desd-extractor\config.toml   (configuracion de la interfaz, sin claves)
+- %LOCALAPPDATA%\desd-extractor\extractor.db  (resultados del escaneo, anomalias, revisiones e historial)
+- %LOCALAPPDATA%\desd-extractor\exports\      (CSV/HTML exportados)
+La clave de SQL nunca se guarda en archivos: la interfaz la pide en cada operacion y el agente la guarda en
+el Credential Manager de Windows.
+
+TABLAS NAS_BOX / NAS_FILE Y AGENTE
+Guardan, por caja y por archivo: nombre, paginas, total de archivos y paginas de la caja, ruta de
+origen, fecha de modificacion del archivo y de la carpeta de la caja (UTC). Lo que desaparece del NAS
+se marca ACTIVO = 0; nunca se borran filas. Vistas: NAS_FILE_V (compilado plano) y NAS_BOX_RESULT_V
+(cruce con result_status). El agente NO escribe en result_status.
+1. Crear las tablas (una vez): pestana "Agente / tablas NAS" > "Crear tablas NAS..." (login con DDL,
+   escribir CREAR), o que el DBA ejecute nas_schema.sql.
+2. El usuario SQL del agente (campo sql.user) necesita SELECT/INSERT/UPDATE sobre NAS_BOX y NAS_FILE;
+   si no los tiene, ejecutar nas_grants.sql (opcional, editando el nombre del usuario).
+3. Servicio de Windows (PowerShell como administrador, en esta carpeta):
+     .\instalar-agente.ps1 -Config "$env:LOCALAPPDATA\desd-extractor\config.toml" -Account "DOMINIO\svc-desd" -Iniciar
+   La cuenta de Windows debe tener acceso SMB a todos los recursos. Cada 10 minutos (configurable) escanea,
+   calcula las diferencias y sube solo lo nuevo, lo modificado y lo borrado; tambien guarda las anomalias.
+   Datos del agente: %ProgramData%\desd-extractor (config.toml, agent.db, status.json, logs\).
+   Estado: pestana "Agente / tablas NAS" o  desd-agent.exe status
+   Prueba en consola, sin servicio:  desd-agent.exe run --once   (clave: set-credential, o la variable
+   DESD_AGENT_SQL_PASSWORD solo para pruebas).
+Salvaguardas: solo se desactiva en recursos escaneados completos y si lo desaparecido no supera el 20 %
+de lo activo del recurso (si no, avisa y no toca nada); PDFs modificados hace menos de 60 s se
+posponen; tras un error espera 1, 2, 4... hasta 30 min; nunca corren dos ciclos a la vez.
+
+ACTUALIZACIONES
+La aplicacion busca versiones nuevas en GitHub (al abrir y cada pocas horas; tambien "Buscar ahora" en
+Configuracion). Si hay una, muestra un aviso: "Instalar" descarga el paquete, verifica su firma, se
+reemplaza a si misma y se reinicia. El agente se actualiza solo con el paquete que deja la aplicacion
+(tambien verificado); el servicio se reinicia al terminar. Sin interfaz:
+  desd-extractor-cli.exe update --check      ver si hay version nueva
+  desd-extractor-cli.exe update --install    descargarla e instalarla
+Solo se instalan paquetes firmados con la clave de los autores: una descarga alterada se rechaza.
+Se conserva la version anterior como *.exe.old por si hay que volver atras.
+
+CLI (opcional)
+  desd-extractor-cli.exe scan [--root RUTA]     escanea y guarda en SQLite
+  desd-extractor-cli.exe boxes --limit 50       lista cajas del ultimo escaneo
+  desd-extractor-cli.exe anomalies [--agent] [--all] [--csv ruta]
+  desd-agent.exe run [--once] | status | set-credential | install | uninstall | init --from CONFIG | reset-sync
+Usa el mismo config.toml que la interfaz (el agente, su copia en %ProgramData%).
+
+NOTA
+Si Windows bloquea un .exe (Smart App Control o una directiva de la organizacion), hay que permitirlo
+o firmarlo; los programas no estan firmados con certificado de Windows. Tras una actualizacion el .exe
+tiene otro hash y puede volver a bloquearse: la aplicacion lo avisa.

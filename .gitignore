@@ -1,0 +1,14 @@
+/target
+/dist
+*.zip
+*.sig
+*.db
+*.db-wal
+*.db-shm
+*.sqlite*
+/config.toml
+status.json
+*.key
+*.log
+.claude/
+graphify-out/

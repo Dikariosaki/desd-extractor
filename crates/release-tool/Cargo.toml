@@ -1,0 +1,11 @@
+[package]
+name = "release-tool"
+version.workspace = true
+edition = "2024"
+publish = false
+
+[dependencies]
+anyhow = "1.0.105"
+clap = { version = "4.6.10", features = ["derive"] }
+desd_core = { path = "../core" }
+getrandom = "0.3"

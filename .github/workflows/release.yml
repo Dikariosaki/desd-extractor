@@ -1,0 +1,44 @@
+name: release
+# Al subir una etiqueta vX.Y.Z: prueba, compila, empaqueta, firma y publica el release.
+on:
+  push:
+    tags: ['v*']
+permissions:
+  contents: write
+jobs:
+  release:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+
+      - name: La etiqueta debe coincidir con la version de Cargo.toml
+        shell: pwsh
+        run: |
+          $tag = '${{ github.ref_name }}'.TrimStart('v')
+          $ver = (Select-String -Path Cargo.toml -Pattern '^version = "(.+)"').Matches[0].Groups[1].Value
+          if ($tag -ne $ver) { throw "La etiqueta ($tag) no coincide con la version de Cargo.toml ($ver)" }
+
+      - run: cargo test --workspace
+
+      - name: Empaquetar
+        shell: pwsh
+        run: ./scripts/package.ps1
+
+      - name: Firmar (clave privada en el secreto UPDATE_SIGNING_KEY)
+        shell: pwsh
+        env:
+          UPDATE_SIGNING_KEY: ${{ secrets.UPDATE_SIGNING_KEY }}
+        run: |
+          $zip = Get-ChildItem dist -Filter 'DESD-Extractor-win64-v*.zip' | Select-Object -First 1
+          ./target/release/release-tool.exe sign --in $zip.FullName --out "$($zip.FullName).sig"
+          if ($LASTEXITCODE -ne 0) { throw 'No se pudo firmar' }
+
+      - name: Publicar
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $files = Get-ChildItem dist -File | Where-Object { $_.Name -like 'DESD-Extractor-win64-v*' } | ForEach-Object { $_.FullName }
+          gh release create '${{ github.ref_name }}' @files --title 'DESD Extractor ${{ github.ref_name }}' --generate-notes
