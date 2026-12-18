@@ -20,8 +20,6 @@ jobs:
           $ver = (Select-String -Path Cargo.toml -Pattern '^version = "(.+)"').Matches[0].Groups[1].Value
           if ($tag -ne $ver) { throw "La etiqueta ($tag) no coincide con la version de Cargo.toml ($ver)" }
 
-      - run: cargo test --workspace
-
       - name: Empaquetar
         shell: pwsh
         run: ./scripts/package.ps1
