@@ -15,7 +15,9 @@ param(
     [string]$Config,
     [string]$Account,
     [switch]$Iniciar,
-    [switch]$Desinstalar
+    [switch]$Desinstalar,
+    # Modo "un clic" (lo usa instalar-servicio.bat): deduce config y cuenta, reinstala si ya existe e inicia el servicio.
+    [switch]$Auto
 )
 
 $ErrorActionPreference = 'Stop'
@@ -30,6 +32,29 @@ if ($Desinstalar) {
     & $agent uninstall
     Write-Host 'Servicio eliminado. Los registros y la configuracion de %ProgramData%\desd-extractor se conservan.'
     return
+}
+
+if ($Auto) {
+    # Configuracion: la de la interfaz de este usuario, o un config.toml junto al script.
+    if (-not $Config) {
+        foreach ($c in @((Join-Path $env:LOCALAPPDATA 'desd-extractor\config.toml'), (Join-Path $here 'config.toml'))) {
+            if (Test-Path $c) { $Config = $c; break }
+        }
+    }
+    if (-not $Config) {
+        throw 'No encuentro config.toml. Abre antes desd-extractor.exe, guarda la configuracion (pestana Configuracion) y vuelve a ejecutar esto, o copia un config.toml junto a este script (hay un ejemplo: config.ejemplo.toml).'
+    }
+    # Cuenta: la del usuario que lo ejecuta (normalmente la que ya tiene acceso al NAS).
+    if (-not $Account) { $Account = "$env:USERDOMAIN\$env:USERNAME" }
+    $Iniciar = $true
+    Write-Host "Configuracion : $Config"
+    Write-Host "Cuenta        : $Account"
+    # Si ya estaba instalado, se reemplaza (los registros y la configuracion se conservan).
+    if (Get-Service -Name DESDExtractorAgent -ErrorAction SilentlyContinue) {
+        Write-Host 'El servicio ya existe: se reinstala.'
+        & $agent uninstall
+        Start-Sleep -Seconds 2
+    }
 }
 
 if (-not $Config -or -not (Test-Path $Config)) { throw 'Indica -Config con la ruta del config.toml (el de la interfaz sirve).' }
