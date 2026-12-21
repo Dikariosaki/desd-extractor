@@ -135,13 +135,23 @@ struct GoneBox {
     share: String,
 }
 
-/// Ruta relativa a la carpeta de la caja (sin separador inicial).
+/// Ruta relativa a la carpeta de la caja (sin separador inicial) y SIN la extensión `.pdf`
+/// (en `NAS_FILE.REL_PATH` se guarda `CAJA2462\00000001`, no `...\00000001.pdf`; `FILE_NAME` y `FILE_PATH` la conservan).
 pub fn rel_path(path: &str, loc_path: &str) -> String {
     let n = loc_path.len();
-    if path.len() > n && path.is_char_boundary(n) && path[..n].eq_ignore_ascii_case(loc_path) {
-        path[n..].trim_start_matches(['\\', '/']).to_string()
+    let rel = if path.len() > n && path.is_char_boundary(n) && path[..n].eq_ignore_ascii_case(loc_path) {
+        path[n..].trim_start_matches(['\\', '/'])
     } else {
-        path.to_string()
+        path
+    };
+    strip_pdf(rel).to_string()
+}
+
+/// Quita un `.pdf` final (cualquier combinación de mayúsculas y minúsculas).
+fn strip_pdf(s: &str) -> &str {
+    match s.len().checked_sub(4) {
+        Some(i) if s.is_char_boundary(i) && s[i..].eq_ignore_ascii_case(".pdf") => &s[..i],
+        _ => s,
     }
 }
 
@@ -601,8 +611,13 @@ mod tests {
 
     #[test]
     fn ruta_relativa_y_nombre() {
-        assert_eq!(rel_path(r"\\s\g1\u\PGNDDHH\N1\sub\a.pdf", r"\\s\g1\u\PGNDDHH\N1"), r"sub\a.pdf");
-        assert_eq!(rel_path(r"\\S\G1\u\a.pdf", r"\\s\g1\u"), "a.pdf");
+        // REL_PATH va sin la extensión .pdf (cualquier capitalización); FILE_NAME la conserva.
+        assert_eq!(rel_path(r"\\s\g1\u\PGNDDHH\N1\sub\a.pdf", r"\\s\g1\u\PGNDDHH\N1"), r"sub\a");
+        assert_eq!(rel_path(r"\\S\G1\u\a.PDF", r"\\s\g1\u"), "a");
+        assert_eq!(rel_path(r"\\s\g1\u\N2462\00000001.Pdf", r"\\s\g1\u\N2462"), "00000001");
+        assert_eq!(rel_path(r"\\s\g1\u\N2\a.pdf.pdf", r"\\s\g1\u\N2"), "a.pdf");
+        assert_eq!(rel_path(r"\\s\g1\u\N2\ñandú.pdf", r"\\s\g1\u\N2"), "ñandú");
+        assert_eq!(strip_pdf("pdf"), "pdf");
         assert_eq!(file_name(r"\\s\g1\u\sub\a.pdf"), "a.pdf");
     }
 
@@ -641,7 +656,7 @@ mod tests {
         assert_eq!((b1.3, b1.4, b1.2), (3, 13, Some(900)));
         let b2 = db.boxes[r"\\srv\g2\u\PGNDDHH\N2000"];
         assert_eq!((b2.3, b2.4), (0, 0));
-        assert!(!db.files[&(b2.0, "c.pdf".to_string())].0);
+        assert!(!db.files[&(b2.0, "c".to_string())].0);
     }
 
     #[test]

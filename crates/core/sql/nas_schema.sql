@@ -36,7 +36,7 @@ CREATE TABLE dbo.NAS_FILE (
   NAS_FILE_ID   bigint IDENTITY(1,1) NOT NULL CONSTRAINT PK_NAS_FILE PRIMARY KEY,
   NAS_BOX_ID    int NOT NULL CONSTRAINT FK_NAS_FILE_BOX REFERENCES dbo.NAS_BOX (NAS_BOX_ID),
   FILE_NAME     nvarchar(260) NOT NULL,
-  REL_PATH      nvarchar(450) NOT NULL,   -- relativa a la caja (incluye subcarpetas)
+  REL_PATH      nvarchar(450) NOT NULL,   -- relativa a la caja (incluye subcarpetas), SIN la extension .pdf
   FILE_PATH     nvarchar(1000) NOT NULL,  -- ruta completa de donde se extrajo
   PAGES         int NULL,                 -- NULL = no se pudo contar
   PAGE_METHOD   varchar(12) NULL,         -- LINEARIZED / TAIL / FULL
