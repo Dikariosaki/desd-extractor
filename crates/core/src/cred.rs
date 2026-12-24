@@ -1,8 +1,8 @@
-//! Credencial SQL del agente en el Credential Manager de Windows (de la cuenta con la que corre el servicio).
+//! Credencial SQL del agente en el Credential Manager de Windows (de la cuenta con la que corre el agente).
 //! La clave nunca va a `config.toml`, a SQLite ni a los registros.
 
 use anyhow::{anyhow, bail, Result};
-use desd_core::sqlserver::Credentials;
+use crate::sqlserver::Credentials;
 
 const SERVICE: &str = "DESD-Extractor-Agent";
 /// Solo para pruebas y ejecuciones puntuales: si existe, se usa en lugar del Credential Manager.
@@ -22,7 +22,7 @@ pub fn load(user: &str) -> Result<Credentials> {
         }
     }
     let password = entry(user)?.get_password().map_err(|e| {
-        anyhow!("no hay clave guardada para «{user}» en el Credential Manager de esta cuenta ({e}); ejecuta `desd-agent set-credential` con la cuenta del servicio")
+        anyhow!("no hay clave guardada para «{user}» en el Credential Manager de esta cuenta ({e}); usa el asistente de la app o `desd-agent set-credential` con la cuenta del agente")
     })?;
     Ok(Credentials { user: user.trim().to_string(), password })
 }
@@ -33,4 +33,9 @@ pub fn store(user: &str, password: &str) -> Result<()> {
 
 pub fn delete(user: &str) -> Result<()> {
     entry(user)?.delete_credential().map_err(|e| anyhow!("no se pudo borrar la credencial: {e}"))
+}
+
+/// `true` si ya hay una clave guardada para ese usuario en esta cuenta de Windows.
+pub fn exists(user: &str) -> bool {
+    entry(user).and_then(|e| e.get_password().map_err(|e| anyhow!("{e}"))).is_ok()
 }

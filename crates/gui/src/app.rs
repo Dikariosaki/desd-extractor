@@ -15,6 +15,7 @@ use eframe::egui;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Tab {
+    Wizard,
     Config,
     Scan,
     Trace,
@@ -66,6 +67,7 @@ pub enum JobMsg {
     /// Resultado de buscar versión nueva; el `bool` indica si la pidió el usuario (para avisar también «estás al día»).
     UpdateCheck(Result<Option<Release>, String>, bool),
     UpdateInstalled(Result<Installed, String>),
+    Wizard(crate::wizard::WizMsg),
 }
 
 /// Estado de las actualizaciones automáticas.
@@ -109,6 +111,9 @@ pub fn load_agent_view() -> AgentView {
         } else {
             "no instalado".into()
         };
+    }
+    if v.service == "no instalado" && desd_core::setup::task_installed() {
+        v.service = "instalado como tarea de tu usuario".into();
     }
     match std::fs::read_to_string(desd_core::config::agent_dir().join("status.json")) {
         Ok(t) => match serde_json::from_str(&t) {
@@ -160,6 +165,7 @@ pub struct App {
     pub app_rows: Vec<ApplicationRow>,
 
     pub update: UpdateState,
+    pub wiz: crate::wizard::Wizard,
 
     // anomalías
     pub anoms: Vec<AnomalyRow>,
@@ -185,7 +191,13 @@ impl App {
     pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
         cc.egui_ctx.set_visuals(egui::Visuals::dark());
         let cfg_path = default_config_path();
-        let (cfg, cfg_msg) = match Config::load(&cfg_path) {
+        // Sin configuración propia, se parte del config.toml que venga junto al programa (para distribuir ya prellenado).
+        let beside = std::env::current_exe().ok().map(|e| e.with_file_name("config.toml")).filter(|p| !cfg_path.exists() && p.exists());
+        let (cfg, cfg_msg) = match Config::load(beside.as_deref().unwrap_or(&cfg_path)) {
+            Ok(mut c) if beside.is_some() => {
+                c.sqlite_path = Config::default().sqlite_path;
+                (c, None)
+            }
             Ok(c) => (c, None),
             Err(e) => (Config::default(), Some((false, format!("No se pudo leer la configuración: {e:#}")))),
         };
@@ -194,6 +206,7 @@ impl App {
         Self {
             shares_text,
             update: UpdateState::default(),
+            wiz: crate::wizard::Wizard::new(),
             anoms: Vec::new(),
             anoms_dirty: true,
             anom_agent: false,
@@ -208,7 +221,7 @@ impl App {
             cfg_path,
             cfg_msg,
             regex_sample: "N2205".into(),
-            tab: Tab::Config,
+            tab: Tab::Wizard,
             tx,
             rx,
             busy: None,
@@ -473,6 +486,7 @@ impl App {
     fn poll_jobs(&mut self) {
         while let Ok(msg) = self.rx.try_recv() {
             match msg {
+                JobMsg::Wizard(m) => self.wizard_msg(m),
                 JobMsg::UpdateCheck(r, manual) => {
                     self.update.checking = false;
                     match r {
@@ -500,6 +514,10 @@ impl App {
                     self.update.installing = false;
                     match r {
                         Ok(done) => {
+                            // El agente en modo tarea se reinicia para que tome la versión nueva.
+                            if let Err(e) = desd_core::setup::restart_agent() {
+                                eprintln!("no se pudo reiniciar el agente: {e:#}");
+                            }
                             // Se relanza el programa ya actualizado y se cierra este.
                             let _ = std::process::Command::new(&done.relaunch).spawn();
                             std::process::exit(0);
@@ -602,6 +620,7 @@ impl eframe::App for App {
         egui::Panel::top("tabs").show(root, |ui| {
             ui.horizontal(|ui| {
                 for (t, label) in [
+                    (Tab::Wizard, "Instalación guiada"),
                     (Tab::Config, "Configuración"),
                     (Tab::Scan, "Escaneo"),
                     (Tab::Trace, "Traza"),
@@ -660,6 +679,7 @@ impl eframe::App for App {
         });
 
         egui::CentralPanel::default().show(root, |ui| match self.tab {
+            Tab::Wizard => self.ui_wizard(ui),
             Tab::Config => self.ui_config(ui),
             Tab::Scan => self.ui_scan(ui),
             Tab::Trace => self.ui_trace(ui),

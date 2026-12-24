@@ -14,7 +14,7 @@ use desd_core::pipeline::Progress;
 use desd_core::sqlserver::SqlClient;
 use serde::Serialize;
 
-use crate::cred;
+use desd_core::cred;
 
 // ───────────────────────── registro ─────────────────────────
 

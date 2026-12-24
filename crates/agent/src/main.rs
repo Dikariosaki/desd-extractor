@@ -2,7 +2,6 @@
 //! Corre como servicio de Windows (`install`) o en una consola (`run`).
 
 mod agent;
-mod cred;
 
 use std::ffi::OsString;
 use std::path::PathBuf;
@@ -13,6 +12,7 @@ use std::time::Duration;
 use anyhow::{bail, Context, Result};
 use clap::{Parser, Subcommand};
 use desd_core::config::{agent_config_path, agent_dir, Config};
+use desd_core::cred;
 use desd_core::store::Store;
 use windows_service::service::{
     ServiceAccess, ServiceControl, ServiceControlAccept, ServiceErrorControl, ServiceExitCode, ServiceInfo, ServiceStartType, ServiceState, ServiceStatus,

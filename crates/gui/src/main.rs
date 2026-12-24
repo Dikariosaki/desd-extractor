@@ -2,6 +2,7 @@
 
 mod app;
 mod tabs;
+mod wizard;
 
 fn main() -> eframe::Result {
     let options = eframe::NativeOptions {

@@ -55,7 +55,11 @@ se marca ACTIVO = 0; nunca se borran filas. Vistas: NAS_FILE_V (compilado plano)
    escribir CREAR), o que el DBA ejecute nas_schema.sql.
 2. El usuario SQL del agente (campo sql.user) necesita SELECT/INSERT/UPDATE sobre NAS_BOX y NAS_FILE;
    si no los tiene, ejecutar nas_grants.sql (opcional, editando el nombre del usuario).
-3. Servicio de Windows. Un clic: doble clic en instalar-servicio.bat (pide administrador, usa la
+INSTALACION RECOMENDADA (sin administrador): extraer el .zip, abrir DESD-Extractor.exe y seguir la
+   pestana "Instalacion guiada". No hay que copiar ni editar archivos. Si se distribuye con un
+   config.toml junto al programa, el asistente sale prellenado (nunca incluye claves).
+
+3. Alternativa como servicio de Windows. Un clic: doble clic en instalar-servicio.bat (pide administrador, usa la
    configuracion guardada en la interfaz y la cuenta de Windows actual, pide la clave SQL, instala e
    inicia; si ya existe lo reinstala). Para quitarlo: desinstalar-servicio.bat.
    Manual (PowerShell como administrador, en esta carpeta):

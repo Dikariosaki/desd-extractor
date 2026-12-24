@@ -4,6 +4,8 @@
 pub mod anomaly;
 pub mod anomaly_store;
 pub mod config;
+#[cfg(windows)]
+pub mod cred;
 pub mod export;
 pub mod nas;
 pub mod pdf;
@@ -11,6 +13,8 @@ pub mod pipeline;
 pub mod review;
 pub mod scanner;
 pub mod service;
+#[cfg(windows)]
+pub mod setup;
 pub mod sqlserver;
 pub mod store;
 pub mod update;
