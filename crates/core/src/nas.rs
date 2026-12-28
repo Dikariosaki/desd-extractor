@@ -82,6 +82,10 @@ pub trait NasDb {
     fn deactivate_boxes(&mut self, ids: &[i32]) -> Result<()>;
     /// Recalcula `TOTAL_FILES`, `TOTAL_PAGES`, `TOTAL_SIZE_BYTES`, `ERROR_FILES` y `LAST_FILE_MTIME` desde `NAS_FILE`.
     fn recompute_boxes(&mut self, ids: &[i32]) -> Result<()>;
+    /// Archivos `(NAS_BOX_ID, REL_PATH)` que en SQL figuran con `ACTIVO = 0`.
+    fn inactive_files(&mut self) -> Result<Vec<(i32, String)>>;
+    /// Cajas que en SQL figuran con `ACTIVO = 0`.
+    fn inactive_boxes(&mut self) -> Result<Vec<i32>>;
 }
 
 #[derive(Debug, Clone)]
@@ -153,6 +157,11 @@ fn strip_pdf(s: &str) -> &str {
         Some(i) if s.is_char_boundary(i) && s[i..].eq_ignore_ascii_case(".pdf") => &s[..i],
         _ => s,
     }
+}
+
+/// Clave de un archivo en `NAS_FILE` (SQL Server compara sin distinguir mayúsculas).
+fn file_key(box_id: i32, rel: &str) -> (i32, String) {
+    (box_id, rel.to_lowercase())
 }
 
 fn file_name(path: &str) -> String {
@@ -241,6 +250,36 @@ impl Store {
             })
         })?;
         rows.collect::<std::result::Result<_, _>>().map_err(Into::into)
+    }
+
+    /// Archivos vistos en este escaneo: `(ruta, clave en NAS_FILE, está subido como activo)`.
+    fn nas_seen_files(&self, run_id: i64) -> Result<Vec<(String, (i32, String), bool)>> {
+        let mut st = self.conn.prepare(
+            "SELECT f.path, f.loc_path, b.box_id, IFNULL(s.active, 0)
+             FROM files f JOIN nas_box_sync b ON b.loc_path = f.loc_path
+             LEFT JOIN nas_file_sync s ON s.path = f.path
+             WHERE f.last_run = ?1",
+        )?;
+        let rows = st.query_map(params![run_id], |r| {
+            let path: String = r.get(0)?;
+            let loc: String = r.get(1)?;
+            let key = file_key(r.get(2)?, &rel_path(&path, &loc));
+            Ok((path, key, r.get::<_, bool>(3)?))
+        })?;
+        rows.collect::<std::result::Result<_, _>>().map_err(Into::into)
+    }
+
+    /// Cajas vistas que creemos subidas pero en SQL están desactivadas: se olvidan para volver a subirlas.
+    fn nas_forget_boxes(&mut self, run_id: i64, inactive: &HashSet<i32>) -> Result<usize> {
+        let found: Vec<String> = {
+            let mut st = self.conn.prepare(
+                "SELECT s.loc_path, s.box_id FROM nas_box_sync s JOIN locations l ON l.path = s.loc_path AND l.last_run = ?1 WHERE s.active = 1",
+            )?;
+            let rows = st.query_map(params![run_id], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i32>(1)?)))?;
+            rows.collect::<std::result::Result<Vec<_>, _>>()?.into_iter().filter(|(_, id)| inactive.contains(id)).map(|(p, _)| p).collect()
+        };
+        self.nas_mark_boxes_inactive(&found.iter().map(String::as_str).collect::<Vec<_>>())?;
+        Ok(found.len())
     }
 
     fn nas_recent_count(&self, run_id: i64, cutoff: i64) -> Result<usize> {
@@ -387,6 +426,11 @@ pub fn sync(store: &mut Store, db: &mut dyn NasDb, run_id: i64, complete: &HashS
     let cutoff = opts.now - opts.settle_seconds as i64;
     let mut touched: HashSet<i32> = HashSet::new();
 
+    // 0. SQL manda sobre lo que el agente recuerda: si algo que sigue en el NAS figura desactivado
+    // (otro agente, un cambio a mano…), se olvida que estaba subido y se vuelve a subir.
+    let inactive_boxes: HashSet<i32> = db.inactive_boxes().context("leyendo cajas desactivadas")?.into_iter().collect();
+    let revived_boxes = store.nas_forget_boxes(run_id, &inactive_boxes)?;
+
     // 1. Cajas nuevas o cambiadas (incluye la fecha de la carpeta).
     let boxes = store.nas_boxes_to_upsert(run_id)?;
     let (boxes, too_long): (Vec<_>, Vec<_>) = boxes.into_iter().partition(|b| b.path.chars().count() <= MAX_PATH_CHARS);
@@ -412,6 +456,16 @@ pub fn sync(store: &mut Store, db: &mut dyn NasDb, run_id: i64, complete: &HashS
     }
 
     // 2. Archivos nuevos o modificados.
+    let inactive: HashSet<(i32, String)> = db.inactive_files().context("leyendo archivos desactivados")?.into_iter().map(|(b, r)| file_key(b, &r)).collect();
+    let seen_files = store.nas_seen_files(run_id)?;
+    let revived: Vec<&str> = seen_files.iter().filter(|(_, k, synced)| *synced && inactive.contains(k)).map(|(p, _, _)| p.as_str()).collect();
+    store.nas_mark_files_inactive(&revived)?;
+    if !revived.is_empty() || revived_boxes > 0 {
+        rep.warnings.push(format!(
+            "{} archivo(s) y {revived_boxes} caja(s) figuraban desactivados en SQL pero siguen en el NAS: se reactivan (revisa que no haya otro agente subiendo a la misma base)",
+            revived.len()
+        ));
+    }
     rep.recent_skipped = store.nas_recent_count(run_id, cutoff)?;
     let pending = store.nas_files_to_upsert(run_id, cutoff)?;
     let (pending, long_files): (Vec<_>, Vec<_>) = pending.into_iter().partition(|p| p.row.rel_path.chars().count() <= MAX_PATH_CHARS);
@@ -427,7 +481,11 @@ pub fn sync(store: &mut Store, db: &mut dyn NasDb, run_id: i64, complete: &HashS
     }
 
     // 3. Desaparecidos: solo en recursos completos y bajo el límite de seguridad.
-    let gone_files = store.nas_gone_files(run_id)?;
+    // Un archivo «desaparecido» cuya clave en SQL sigue presente (p. ej. `a.PDF` renombrado a `a.pdf`) no se
+    // desactiva: la fila es la misma. Solo se olvida la ruta vieja.
+    let present: HashSet<(i32, String)> = seen_files.into_iter().map(|(_, k, _)| k).collect();
+    let (renamed, gone_files): (Vec<_>, Vec<_>) = store.nas_gone_files(run_id)?.into_iter().partition(|g| present.contains(&file_key(g.box_id, &g.rel_path)));
+    store.nas_mark_files_inactive(&renamed.iter().map(|g| g.path.as_str()).collect::<Vec<_>>())?;
     let gone_boxes = store.nas_gone_boxes(run_id)?;
     let active_files = store.nas_active_files_by_root()?;
     let active_boxes = store.nas_active_boxes_by_root()?;
@@ -552,6 +610,12 @@ mod tests {
             }
             Ok(())
         }
+        fn inactive_files(&mut self) -> Result<Vec<(i32, String)>> {
+            Ok(self.files.iter().filter(|(_, f)| !f.0).map(|(k, _)| k.clone()).collect())
+        }
+        fn inactive_boxes(&mut self) -> Result<Vec<i32>> {
+            Ok(self.boxes.values().filter(|b| !b.1).map(|b| b.0).collect())
+        }
         fn recompute_boxes(&mut self, ids: &[i32]) -> Result<()> {
             for b in self.boxes.values_mut().filter(|b| ids.contains(&b.0)) {
                 let act: Vec<_> = self.files.iter().filter(|((bid, _), f)| *bid == b.0 && f.0).collect();
@@ -599,6 +663,39 @@ mod tests {
         let d = tempfile::tempdir().unwrap();
         let s = Store::open(&d.path().join("t.db")).unwrap();
         (d, s)
+    }
+
+    #[test]
+    fn lo_desactivado_en_sql_que_sigue_en_el_nas_se_reactiva() {
+        let (_d, mut s) = store();
+        let mut db = FakeNas::default();
+        let data = [("g1", "N1", 1, vec![("a.pdf", 2, 10), ("b.pdf", 3, 10)])];
+        let r = scan(&mut s, &data);
+        sync(&mut s, &mut db, r, &all_ok(), &opts()).unwrap();
+        // Otro proceso desactiva la caja y sus archivos.
+        db.files.values_mut().for_each(|f| f.0 = false);
+        db.boxes.values_mut().for_each(|b| b.1 = false);
+        let r = scan(&mut s, &data);
+        let rep = sync(&mut s, &mut db, r, &all_ok(), &opts()).unwrap();
+        assert!(db.files.values().all(|f| f.0), "{rep:?}");
+        let b = db.boxes.values().next().unwrap();
+        assert_eq!((b.1, b.3, b.4), (true, 2, 5));
+        assert!(rep.warnings.iter().any(|w| w.contains("reactivan")));
+    }
+
+    #[test]
+    fn renombrar_solo_la_extension_no_desactiva() {
+        let (_d, mut s) = store();
+        let mut db = FakeNas::default();
+        let pad: Vec<(&str, u32, i64)> = vec![("a.PDF", 2, 10), ("b.pdf", 1, 10), ("c.pdf", 1, 10), ("d.pdf", 1, 10), ("e.pdf", 1, 10), ("f.pdf", 1, 10)];
+        let r = scan(&mut s, &[("g1", "N1", 1, pad.clone())]);
+        sync(&mut s, &mut db, r, &all_ok(), &opts()).unwrap();
+        let mut renamed = pad;
+        renamed[0].0 = "a.pdf";
+        let r = scan(&mut s, &[("g1", "N1", 2, renamed)]);
+        let rep = sync(&mut s, &mut db, r, &all_ok(), &opts()).unwrap();
+        assert!(db.files.values().all(|f| f.0), "{rep:?}");
+        assert_eq!(rep.files_deactivated, 0);
     }
 
     #[test]

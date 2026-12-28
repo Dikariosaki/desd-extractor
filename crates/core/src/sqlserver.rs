@@ -418,6 +418,22 @@ impl crate::nas::NasDb for SqlClient {
         self.tran_exec(sql, &[])
     }
 
+    fn inactive_files(&mut self) -> Result<Vec<(i32, String)>> {
+        let Self { rt, client } = self;
+        rt.block_on(async {
+            let rows = client.simple_query("SELECT NAS_BOX_ID, REL_PATH FROM dbo.NAS_FILE WHERE ACTIVO = 0").await?.into_first_result().await?;
+            Ok(rows.iter().map(|r| (r.get::<i32, _>(0).unwrap_or_default(), r.get::<&str, _>(1).unwrap_or_default().to_string())).collect())
+        })
+    }
+
+    fn inactive_boxes(&mut self) -> Result<Vec<i32>> {
+        let Self { rt, client } = self;
+        rt.block_on(async {
+            let rows = client.simple_query("SELECT NAS_BOX_ID FROM dbo.NAS_BOX WHERE ACTIVO = 0").await?.into_first_result().await?;
+            Ok(rows.iter().filter_map(|r| r.get::<i32, _>(0)).collect())
+        })
+    }
+
     fn recompute_boxes(&mut self, ids: &[i32]) -> Result<()> {
         if ids.is_empty() {
             return Ok(());
