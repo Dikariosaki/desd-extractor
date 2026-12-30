@@ -65,6 +65,33 @@ impl Default for UpdateConfig {
     }
 }
 
+/// Subida de los PDFs a Azure Blob Storage. Apagada por defecto; la cadena de conexión no va aquí
+/// (se guarda en el Credential Manager, ver `cred`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct AzureConfig {
+    pub enabled: bool,
+    pub container: String,
+    /// Empresa cuya `planimetria` da el número de caja PYS.
+    pub empresa_id: Option<i32>,
+    /// Primera carpeta dentro del contenedor (normalmente el nombre de la empresa).
+    pub prefix: String,
+    /// Un PDF se sube cuando lleva estos minutos sin cambiar.
+    pub settle_minutes: u64,
+    /// Subidas simultáneas.
+    pub concurrency: usize,
+    /// Los PDFs más grandes que esto no se suben.
+    pub max_file_mb: u64,
+    /// Piloto: si no está vacío, solo se sube esta caja del NAS (p. ej. `A1234`).
+    pub only_box: String,
+}
+
+impl Default for AzureConfig {
+    fn default() -> Self {
+        Self { enabled: false, container: "expedientes".into(), empresa_id: None, prefix: String::new(), settle_minutes: 30, concurrency: 4, max_file_mb: 1024, only_box: String::new() }
+    }
+}
+
 /// Una raíz efectiva a escanear: `host\share`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RootSpec {
@@ -113,6 +140,7 @@ pub struct Config {
     /// Omitir filas cuyas páginas en disco no coinciden con `result_status.total_pages` / `SUM(result_file.pages)`.
     pub verify_pages: bool,
     pub agent: AgentConfig,
+    pub azure: AzureConfig,
     pub anomalies: AnomalyConfig,
     pub update: UpdateConfig,
     pub sql: SqlConfig,
@@ -137,6 +165,7 @@ impl Default for Config {
             items_mode: ItemsMode::default(),
             verify_pages: true,
             agent: AgentConfig::default(),
+            azure: AzureConfig::default(),
             anomalies: AnomalyConfig::default(),
             update: UpdateConfig::default(),
             sql: SqlConfig::default(),
@@ -183,8 +212,21 @@ impl Config {
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent)?;
         }
-        std::fs::write(path, toml::to_string_pretty(self)?)?;
+        // Escritura atómica: el agente puede estar leyendo el archivo en ese momento.
+        let tmp = path.with_extension("toml.tmp");
+        std::fs::write(&tmp, toml::to_string_pretty(self)?)?;
+        std::fs::rename(&tmp, path)?;
         Ok(())
+    }
+
+    /// Cambia solo la sección `[azure]` de una configuración ya escrita (la del agente).
+    pub fn set_azure_in(path: &std::path::Path, azure: &AzureConfig) -> Result<()> {
+        if !path.exists() {
+            anyhow::bail!("primero instala el agente (no existe {})", path.display());
+        }
+        let mut c = Self::load(path)?;
+        c.azure = azure.clone();
+        c.save(path)
     }
 
     /// Copia para el agente: misma configuración pero con su propio SQLite en `%ProgramData%` (nunca lleva clave).
@@ -263,6 +305,7 @@ mod tests {
     #[test]
     fn config_parcial_usa_defaults() {
         let c: Config = toml::from_str("network_root = \"x\"").unwrap();
+        assert_eq!((c.azure.enabled, c.azure.container.as_str()), (false, "expedientes"));
         assert_eq!(c.max_depth, 4);
         assert_eq!(c.sql.port, 1433);
     }

@@ -39,3 +39,34 @@ pub fn delete(user: &str) -> Result<()> {
 pub fn exists(user: &str) -> bool {
     entry(user).and_then(|e| e.get_password().map_err(|e| anyhow!("{e}"))).is_ok()
 }
+
+// ───── cadena de conexión de Azure Blob ─────
+
+const AZURE_SERVICE: &str = "DESD-Extractor-Azure";
+/// Solo para pruebas: si existe, se usa en lugar del Credential Manager.
+const ENV_AZURE: &str = "DESD_AZURE_CONNECTION";
+
+fn azure_entry() -> Result<keyring::Entry> {
+    keyring::Entry::new(AZURE_SERVICE, "blob").map_err(|e| anyhow!("Credential Manager: {e}"))
+}
+
+pub fn load_azure() -> Result<String> {
+    if let Ok(c) = std::env::var(ENV_AZURE) {
+        if !c.is_empty() {
+            return Ok(c);
+        }
+    }
+    azure_entry()?.get_password().map_err(|_| anyhow!("no hay cadena de conexión de Azure guardada en esta cuenta de Windows (guárdala en la pestaña Azure)"))
+}
+
+pub fn store_azure(connection: &str) -> Result<()> {
+    azure_entry()?.set_password(connection.trim()).map_err(|e| anyhow!("no se pudo guardar la cadena de conexión: {e}"))
+}
+
+pub fn delete_azure() -> Result<()> {
+    azure_entry()?.delete_credential().map_err(|e| anyhow!("no se pudo borrar la cadena de conexión: {e}"))
+}
+
+pub fn azure_exists() -> bool {
+    load_azure().is_ok()
+}

@@ -1,7 +1,11 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod app;
+mod azure_ui;
+mod home;
+mod problems;
 mod tabs;
+mod widgets;
 mod wizard;
 
 fn main() -> eframe::Result {

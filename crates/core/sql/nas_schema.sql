@@ -84,3 +84,11 @@ OUTER APPLY (SELECT COUNT(*) AS N
              WHERE LTRIM(RTRIM([value])) <> N'') m
 WHERE b.ACTIVO = 1;
 GO
+
+-- Estado de la subida a Azure Blob (columnas anadidas en la 0.4.0).
+IF COL_LENGTH(N'dbo.NAS_FILE', N'BLOB_STATUS') IS NULL
+ALTER TABLE dbo.NAS_FILE ADD
+  BLOB_PATH        nvarchar(600) NULL,   -- ruta dentro del contenedor
+  BLOB_STATUS      varchar(20)   NULL,   -- SUBIDO / YA_ESTABA / DIFERENTE / CAMBIO_DESPUES
+  BLOB_UPLOADED_AT datetime2(0)  NULL;
+GO

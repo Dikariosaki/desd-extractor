@@ -3,6 +3,8 @@
 
 pub mod anomaly;
 pub mod anomaly_store;
+pub mod azure;
+pub mod azure_plan;
 pub mod config;
 #[cfg(windows)]
 pub mod cred;
@@ -19,6 +21,8 @@ pub mod sqlserver;
 pub mod store;
 pub mod update;
 pub mod update_key;
+pub mod upload;
+pub mod upload_store;
 
 /// Normaliza el nombre de una carpeta de caja: mayúsculas, sin espacios y sin el prefijo `CAJA `.
 pub fn normalize_box(name: &str) -> String {

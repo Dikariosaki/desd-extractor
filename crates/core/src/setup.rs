@@ -106,7 +106,12 @@ fn same_file(a: &Path, b: &Path) -> bool {
 /// Escribe la configuración que lee el agente (sin claves).
 pub fn write_agent_config(cfg: &Config) -> Result<PathBuf> {
     let dest = agent_config_path();
-    cfg.for_agent().save(&dest).with_context(|| format!("no se pudo escribir {}", dest.display()))?;
+    let mut agent = cfg.for_agent();
+    // La sección [azure] se administra desde la pestaña Azure: reinstalar no la pisa.
+    if let Ok(true) = dest.try_exists() {
+        agent.azure = Config::load(&dest)?.azure;
+    }
+    agent.save(&dest).with_context(|| format!("no se pudo escribir {}", dest.display()))?;
     Ok(dest)
 }
 

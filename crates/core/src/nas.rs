@@ -701,7 +701,7 @@ mod tests {
     #[test]
     fn el_script_se_divide_en_lotes() {
         let b = schema_batches();
-        assert_eq!(b.len(), 6, "2 tablas + 2 índices + 2 vistas");
+        assert_eq!(b.len(), 7, "2 tablas + 2 índices + 2 vistas + columnas BLOB");
         assert!(b.iter().all(|x| !x.contains("\nGO\n")));
         assert!(b.iter().any(|x| x.contains("CREATE OR ALTER VIEW dbo.NAS_FILE_V")));
     }
@@ -923,6 +923,103 @@ mod tests {
         assert!(!r.sync.warnings.is_empty());
         assert_eq!(q(&mut db, "SELECT COUNT(*) FROM dbo.NAS_BOX WHERE ACTIVO = 1"), 3);
         assert_eq!(q(&mut db, "SELECT COUNT(*) FROM dbo.NAS_FILE WHERE ACTIVO = 1"), 13);
+    }
+
+    /// Subida a Azure de punta a punta: SQL Server real + Azurite (contenedor `expedientes` ya creado).
+    /// Requiere DESD_TEST_SQL_* y DESD_TEST_AZURE (cadena de conexión de Azurite). Crea/borra tablas de prueba.
+    #[test]
+    #[ignore]
+    fn integracion_azure_real() {
+        use crate::azure::{parse_connection_string, AzureBlobs};
+        use crate::config::{AzureConfig, SqlConfig};
+        use crate::sqlserver::{Credentials, SqlClient};
+        use crate::upload::{run_pass, BlobError, BlobStore, Created, UploadDb};
+        use std::fs;
+
+        let d = tempfile::tempdir().unwrap();
+        let host = d.path().join("srv");
+        let mk = |user: &str, key: &str, files: &[&str]| {
+            let dir = host.join("g1").join(user).join("PGNDDHH").join(key);
+            fs::create_dir_all(&dir).unwrap();
+            for n in files {
+                fs::write(dir.join(n), pdf_bytes(1)).unwrap();
+            }
+        };
+        mk("beto", "A1234", &["10001.pdf"]);
+        std::thread::sleep(std::time::Duration::from_millis(1100));
+        mk("ana", "A1234", &["10001.pdf", "10002 (2).PDF", "10003.pdf"]);
+        mk("ana", "X9999", &["1.pdf"]);
+
+        let mut cfg = Config::default();
+        cfg.network_host = host.to_string_lossy().into_owned();
+        cfg.shares = vec!["g1".into()];
+        cfg.sqlite_path = d.path().join("agent.db").to_string_lossy().into_owned();
+        cfg.agent.settle_seconds = 0;
+
+        let env = |k: &str| std::env::var(k).unwrap();
+        // Borra tablas: solo contra una base desechable.
+        assert!(env("DESD_TEST_SQL_DB").ends_with("_t"), "la base de prueba debe terminar en _t");
+        let sql = SqlConfig { host: env("DESD_TEST_SQL_HOST"), port: env("DESD_TEST_SQL_PORT").parse().unwrap(), database: env("DESD_TEST_SQL_DB"), user: String::new(), encrypt: false, trust_cert: true };
+        let creds = Credentials { user: env("DESD_TEST_SQL_USER"), password: env("DESD_TEST_SQL_PASSWORD") };
+        let mut db = SqlClient::connect(&sql, &creds).unwrap();
+        db.test_scalar(
+            "DROP VIEW IF EXISTS dbo.NAS_FILE_V; DROP VIEW IF EXISTS dbo.NAS_BOX_RESULT_V; DROP TABLE IF EXISTS dbo.NAS_FILE; DROP TABLE IF EXISTS dbo.NAS_BOX;
+             DROP TABLE IF EXISTS dbo.planimetria; DROP TABLE IF EXISTS dbo.empresa;
+             CREATE TABLE dbo.empresa (id int IDENTITY(1,1) PRIMARY KEY, nombre nvarchar(250) NOT NULL, is_active bit NOT NULL);
+             CREATE TABLE dbo.planimetria (id int IDENTITY(1,1) PRIMARY KEY, empresa_id int NOT NULL, pys_box nvarchar(50) NOT NULL, archivo_central nvarchar(50) NOT NULL);
+             SELECT 0",
+        )
+        .unwrap();
+        db.test_scalar("INSERT dbo.empresa VALUES (N'Entidad', 1); INSERT dbo.planimetria VALUES (1, N'123', N'A1234'); SELECT 0").unwrap();
+        for table in ["result_file", "result_status", "result"] {
+            db.test_scalar(&format!("IF OBJECT_ID(N'dbo.[{table}]') IS NULL CREATE TABLE dbo.[{table}] (id int, result_id int, empresa_id int, carpeta nvarchar(50), status nvarchar(16), total_files int, total_pages int, total_items_expected int, models nvarchar(250), deleted_at datetime2); SELECT 0")).unwrap();
+        }
+        db.ensure_schema().unwrap();
+        db.ensure_schema().unwrap();
+        run_cycle(&cfg, Arc::new(AtomicBool::new(false)), Arc::new(Progress::default()), &mut db).unwrap();
+
+        assert_eq!(db.empresas().unwrap(), vec![(1, "Entidad".to_string())]);
+        assert!(db.upload_missing_permissions().unwrap().is_empty());
+        assert!(db.has_blob_columns().unwrap());
+
+        let conn = parse_connection_string(&env("DESD_TEST_AZURE")).unwrap();
+        let blobs = AzureBlobs::new(&conn, "expedientes").unwrap();
+        blobs.check().unwrap();
+        assert!(AzureBlobs::new(&conn, "no-existe").unwrap().check().unwrap_err().to_string().contains("contenedor"));
+        // Un blob previo distinto: no debe tocarse. La carpeta es única por ejecución.
+        let prefix = format!("Entidad-{}", std::process::id());
+        let other = format!("{prefix}/000123/10003.pdf");
+        assert_eq!(blobs.create(&other, b"original".to_vec()).unwrap(), Created::Yes);
+        assert_eq!(blobs.create(&other, b"otro contenido".to_vec()).unwrap(), Created::Exists(Some(8)));
+
+        let azure = AzureConfig { enabled: true, empresa_id: Some(1), prefix: prefix.clone(), ..Default::default() };
+        let connect = || -> anyhow::Result<Box<dyn UploadDb>> { Ok(Box::new(SqlClient::connect(&sql, &creds)?)) };
+        let later = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs() as i64 + 3600;
+        let mut store = Store::open(std::path::Path::new(&cfg.sqlite_path)).unwrap();
+        let r = run_pass(&mut store, &connect, &blobs, &azure, later, &|| true).unwrap();
+        assert_eq!((r.uploaded, r.existed, r.failed, r.fatal.clone()), (2, 1, 0, None), "{r:?} {:?}", store.blob_states().unwrap());
+        // Piloto: el simulacro se limita a la caja pedida.
+        let pilot = AzureConfig { only_box: "caja x9999".into(), ..azure.clone() };
+        let only = crate::upload::preview(&mut SqlClient::connect(&sql, &creds).unwrap(), &pilot, later).unwrap();
+        assert_eq!(only.len(), 1);
+        let mut listed: Vec<(String, u64)> = blobs.list(&format!("{prefix}/000123")).unwrap().into_iter().collect();
+        listed.sort();
+        let size = pdf_bytes(1).len() as u64;
+        assert_eq!(
+            listed,
+            vec![(format!("{prefix}/000123/10001.pdf"), size), (format!("{prefix}/000123/10002 (2).pdf"), size), (other, 8)]
+        );
+        let q = |db: &mut SqlClient, s: &str| db.test_scalar(s).unwrap().unwrap_or(-1);
+        let mut db = SqlClient::connect(&sql, &creds).unwrap();
+        assert_eq!(q(&mut db, "SELECT COUNT(*) FROM dbo.NAS_FILE WHERE BLOB_STATUS = 'SUBIDO' AND BLOB_UPLOADED_AT IS NOT NULL AND BLOB_PATH LIKE '%/000123/%'"), 2);
+        assert_eq!(q(&mut db, "SELECT COUNT(*) FROM dbo.NAS_FILE WHERE BLOB_STATUS = 'DIFERENTE'"), 1);
+        let r = run_pass(&mut store, &connect, &blobs, &azure, later, &|| true).unwrap();
+        assert_eq!((r.uploaded, r.failed), (0, 0), "{r:?}");
+
+        // Clave equivocada: error que detiene, sin filtrar la clave.
+        let bad = env("DESD_TEST_AZURE").replace("AccountKey=", "AccountKey=AAAA");
+        let bad = AzureBlobs::new(&parse_connection_string(&bad).unwrap(), "expedientes").unwrap();
+        assert!(matches!(bad.list("x"), Err(BlobError::Fatal(_))), "{:?}", bad.list("x"));
     }
 
     #[test]

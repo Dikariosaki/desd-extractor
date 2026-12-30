@@ -11,7 +11,16 @@ use desd_core::service::{self, ApplyReport};
 use desd_core::sqlserver::{Credentials, SqlClient};
 use desd_core::store::{ApplicationInfo, ApplicationRow, BoxRow, FileRow, Store};
 use desd_core::update::{self, Installed, Release};
+use desd_core::upload_store::DuplicateCopy;
 use eframe::egui;
+
+/// Vista dentro de la pestaña Problemas.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum ProblemView {
+    Duplicates,
+    Misnamed,
+    Others,
+}
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Tab {
@@ -24,6 +33,8 @@ pub enum Tab {
     History,
     Anomalies,
     Agent,
+    Home,
+    Azure,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -68,6 +79,8 @@ pub enum JobMsg {
     UpdateCheck(Result<Option<Release>, String>, bool),
     UpdateInstalled(Result<Installed, String>),
     Wizard(crate::wizard::WizMsg),
+    Azure(crate::azure_ui::AzureMsg),
+    Overview(Box<crate::home::Overview>),
 }
 
 /// Estado de las actualizaciones automáticas.
@@ -179,6 +192,13 @@ pub struct App {
     pub anom_only_active: bool,
     pub anom_sel: Option<(String, String)>,
 
+    pub problem_view: ProblemView,
+    pub problem_text: String,
+    pub duplicates: Vec<DuplicateCopy>,
+    pub azure: crate::azure_ui::AzureTab,
+    pub overview_cache: Option<(std::time::Instant, crate::home::Overview)>,
+    pub overview_loading: bool,
+
     // agente / tablas NAS
     pub shares_text: String,
     pub agent_view: Option<(std::time::Instant, AgentView)>,
@@ -209,7 +229,13 @@ impl App {
             wiz: crate::wizard::Wizard::new(),
             anoms: Vec::new(),
             anoms_dirty: true,
-            anom_agent: false,
+            anom_agent: desd_core::config::agent_sqlite_path().exists(),
+            problem_view: ProblemView::Duplicates,
+            problem_text: String::new(),
+            duplicates: Vec::new(),
+            azure: Default::default(),
+            overview_cache: None,
+            overview_loading: false,
             anom_kind: String::new(),
             anom_sev: String::new(),
             anom_share: String::new(),
@@ -221,7 +247,8 @@ impl App {
             cfg_path,
             cfg_msg,
             regex_sample: "N2205".into(),
-            tab: Tab::Wizard,
+            // Con el agente ya instalado se entra por el resumen; si no, por el asistente.
+            tab: if desd_core::config::agent_config_path().exists() { Tab::Home } else { Tab::Wizard },
             tx,
             rx,
             busy: None,
@@ -315,6 +342,8 @@ impl App {
         } else {
             self.open_store().and_then(|s| s.list_anomalies())
         };
+        let db = if self.anom_agent { desd_core::config::agent_sqlite_path() } else { PathBuf::from(&self.cfg.sqlite_path) };
+        self.duplicates = if db.exists() { Store::open(&db).and_then(|s| s.duplicate_copies()).unwrap_or_default() } else { Vec::new() };
         match res {
             Ok(a) => self.anoms = a,
             Err(e) => {
@@ -487,6 +516,12 @@ impl App {
         while let Ok(msg) = self.rx.try_recv() {
             match msg {
                 JobMsg::Wizard(m) => self.wizard_msg(m),
+                JobMsg::Azure(m) => self.azure_msg(m),
+                JobMsg::Overview(o) => {
+                    if std::mem::take(&mut self.overview_loading) {
+                        self.overview_cache = Some((std::time::Instant::now(), *o));
+                    }
+                }
                 JobMsg::UpdateCheck(r, manual) => {
                     self.update.checking = false;
                     match r {
@@ -620,18 +655,29 @@ impl eframe::App for App {
         egui::Panel::top("tabs").show(root, |ui| {
             ui.horizontal(|ui| {
                 for (t, label) in [
-                    (Tab::Wizard, "Instalación guiada"),
-                    (Tab::Config, "Configuración"),
+                    (Tab::Home, "Inicio"),
+                    (Tab::Anomalies, "Problemas"),
+                    (Tab::Azure, "Azure"),
                     (Tab::Scan, "Escaneo"),
-                    (Tab::Trace, "Traza"),
-                    (Tab::Review, "Revisión (ANTES → DESPUÉS)"),
-                    (Tab::Apply, "Aplicar"),
-                    (Tab::History, "Historial"),
-                    (Tab::Anomalies, "Anomalías"),
-                    (Tab::Agent, "Agente / tablas NAS"),
+                    (Tab::Config, "Configuración"),
+                    (Tab::Wizard, "Instalación"),
+                    (Tab::Agent, "Agente"),
                 ] {
                     ui.selectable_value(&mut self.tab, t, label);
                 }
+                ui.separator();
+                ui.menu_button("Avanzado", |ui| {
+                    for (t, label) in [
+                        (Tab::Trace, "Traza"),
+                        (Tab::Review, "Revisión de result_status (ANTES → DESPUÉS)"),
+                        (Tab::Apply, "Aplicar"),
+                        (Tab::History, "Historial"),
+                    ] {
+                        if ui.selectable_value(&mut self.tab, t, label).clicked() {
+                            ui.close();
+                        }
+                    }
+                });
             });
         });
 
@@ -686,7 +732,9 @@ impl eframe::App for App {
             Tab::Review => self.ui_review(ui),
             Tab::Apply => self.ui_apply(ui),
             Tab::History => self.ui_history(ui),
-            Tab::Anomalies => self.ui_anomalies(ui),
+            Tab::Anomalies => self.ui_problems(ui),
+            Tab::Home => self.ui_home(ui),
+            Tab::Azure => self.ui_azure(ui),
             Tab::Agent => self.ui_agent(ui),
         });
 

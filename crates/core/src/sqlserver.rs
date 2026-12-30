@@ -7,9 +7,11 @@ use tiberius::{AuthMethod, Client, Config as TdsConfig, EncryptionLevel, ToSql};
 use tokio::net::TcpStream;
 use tokio_util::compat::{Compat, TokioAsyncWriteCompatExt};
 
+use crate::azure_plan::{NasFile, Planimetria};
 use crate::config::SqlConfig;
 use crate::normalize_box;
 use crate::review::DbRow;
+use crate::upload::BlobMark;
 
 /// Credenciales del admin de la BD: solo viven en memoria.
 #[derive(Clone)]
@@ -294,6 +296,104 @@ impl SqlClient {
                 }
             }
         })
+    }
+}
+
+// ───────────────────────── subida a Azure ─────────────────────────
+
+impl SqlClient {
+    /// Empresas activas `(id, nombre)`, para elegir de cuál es la planimetría.
+    pub fn empresas(&mut self) -> Result<Vec<(i32, String)>> {
+        let Self { rt, client } = self;
+        rt.block_on(async {
+            let rows = client.simple_query("SELECT id, nombre FROM dbo.empresa WHERE is_active = 1 ORDER BY nombre").await?.into_first_result().await?;
+            Ok(rows.iter().map(|r| (r.get::<i32, _>(0).unwrap_or_default(), r.get::<&str, _>(1).unwrap_or_default().to_string())).collect())
+        })
+    }
+
+    /// Permisos que le faltan a este usuario para subir a Azure (vacío = todo bien).
+    pub fn upload_missing_permissions(&mut self) -> Result<Vec<String>> {
+        let mut missing = Vec::new();
+        for (table, perm) in [("planimetria", "SELECT"), ("empresa", "SELECT"), ("NAS_BOX", "SELECT"), ("NAS_FILE", "SELECT"), ("NAS_FILE", "UPDATE")] {
+            let sql = format!("SELECT CAST(ISNULL(HAS_PERMS_BY_NAME('dbo.{table}', 'OBJECT', '{perm}'), 0) AS int)");
+            let Self { rt, client } = self;
+            let ok = rt.block_on(async {
+                let row = client.simple_query(sql).await?.into_row().await?;
+                Ok::<_, anyhow::Error>(row.and_then(|r| r.get::<i32, _>(0)) == Some(1))
+            })?;
+            if !ok {
+                missing.push(format!("{perm} en dbo.{table}"));
+            }
+        }
+        Ok(missing)
+    }
+}
+
+impl crate::upload::UploadDb for SqlClient {
+    fn nas_files(&mut self) -> Result<Vec<NasFile>> {
+        let sql = "SELECT f.NAS_FILE_ID, b.BOX_KEY, b.BOX_PATH, f.FILE_NAME, f.REL_PATH, f.FILE_PATH, f.SIZE_BYTES,
+                          DATEDIFF_BIG(SECOND, '19700101', f.FILE_MTIME), f.PAGES, f.COUNT_ERROR
+                   FROM dbo.NAS_FILE f
+                   JOIN dbo.NAS_BOX b ON b.NAS_BOX_ID = f.NAS_BOX_ID
+                   WHERE f.ACTIVO = 1 AND b.ACTIVO = 1";
+        let Self { rt, client } = self;
+        rt.block_on(async {
+            let rows = client.simple_query(sql).await?.into_first_result().await?;
+            let text = |r: &tiberius::Row, i: usize| r.get::<&str, _>(i).unwrap_or_default().to_string();
+            Ok(rows
+                .iter()
+                .map(|r| NasFile {
+                    id: r.get::<i64, _>(0).unwrap_or_default(),
+                    box_key: text(r, 1),
+                    box_path: text(r, 2),
+                    name: text(r, 3),
+                    rel_path: text(r, 4),
+                    path: text(r, 5),
+                    size: r.get::<i64, _>(6).unwrap_or_default().max(0) as u64,
+                    mtime: r.get::<i64, _>(7).unwrap_or_default(),
+                    pages: r.get::<i32, _>(8),
+                    error: r.get::<&str, _>(9).map(str::to_string),
+                })
+                .collect())
+        })
+    }
+
+    fn planimetria(&mut self, empresa: i32) -> Result<Vec<Planimetria>> {
+        let Self { rt, client } = self;
+        rt.block_on(async {
+            let sql = "SELECT CAST(archivo_central AS nvarchar(50)), CAST(pys_box AS nvarchar(50)) FROM dbo.planimetria WHERE empresa_id = @P1";
+            let rows = client.query(sql, &[&empresa]).await?.into_first_result().await?;
+            Ok(rows
+                .iter()
+                .map(|r| Planimetria { archivo_central: r.get::<&str, _>(0).unwrap_or_default().to_string(), pys_box: r.get::<&str, _>(1).unwrap_or_default().to_string() })
+                .collect())
+        })
+    }
+
+    fn has_blob_columns(&mut self) -> Result<bool> {
+        let Self { rt, client } = self;
+        rt.block_on(async {
+            let row = client.simple_query("SELECT CASE WHEN COL_LENGTH('dbo.NAS_FILE', 'BLOB_STATUS') IS NULL THEN 0 ELSE 1 END").await?.into_row().await?;
+            Ok(row.and_then(|r| r.get::<i32, _>(0)) == Some(1))
+        })
+    }
+
+    fn set_blob_status(&mut self, rows: &[BlobMark]) -> Result<()> {
+        for chunk in rows.chunks(500) {
+            let sql = format!(
+                "UPDATE f SET BLOB_PATH = v.p, BLOB_STATUS = v.s,
+                        BLOB_UPLOADED_AT = CASE WHEN v.s = 'SUBIDO' THEN SYSUTCDATETIME() ELSE f.BLOB_UPLOADED_AT END
+                 FROM dbo.NAS_FILE f
+                 JOIN (VALUES {}) AS v(id, p, s) ON f.NAS_FILE_ID = v.id",
+                values_rows(chunk.len(), 3)
+            );
+            let mut params: Vec<&dyn ToSql> = Vec::with_capacity(chunk.len() * 3);
+            for r in chunk {
+                params.extend_from_slice(&[&r.id as &dyn ToSql, &r.blob, &r.status]);
+            }
+            self.tran_exec(sql, &params)?;
+        }
+        Ok(())
     }
 }
 

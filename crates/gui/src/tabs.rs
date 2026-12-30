@@ -10,13 +10,13 @@ use egui_extras::{Column, TableBuilder};
 
 use crate::app::{App, LoginDialog, LoginPurpose, RevFilter};
 
-const GREEN: Color32 = Color32::from_rgb(120, 220, 140);
-const AMBER: Color32 = Color32::from_rgb(240, 190, 90);
-const RED: Color32 = Color32::from_rgb(240, 120, 120);
-const BLUE: Color32 = Color32::from_rgb(130, 180, 255);
-const GRAY: Color32 = Color32::from_rgb(160, 160, 160);
+pub const GREEN: Color32 = Color32::from_rgb(120, 220, 140);
+pub const AMBER: Color32 = Color32::from_rgb(240, 190, 90);
+pub const RED: Color32 = Color32::from_rgb(240, 120, 120);
+pub const BLUE: Color32 = Color32::from_rgb(130, 180, 255);
+pub const GRAY: Color32 = Color32::from_rgb(160, 160, 160);
 
-fn n(i: i64) -> String {
+pub fn n(i: i64) -> String {
     let s = i.abs().to_string();
     let mut out = String::new();
     for (k, c) in s.chars().enumerate() {
@@ -54,11 +54,11 @@ fn sev_color(s: Severity) -> Color32 {
     }
 }
 
-fn open_folder(p: &std::path::Path) {
+pub fn open_folder(p: &std::path::Path) {
     let _ = std::process::Command::new("explorer").arg(p).spawn();
 }
 
-fn stamp() -> String {
+pub fn stamp() -> String {
     chrono::Local::now().format("%Y%m%d_%H%M%S").to_string()
 }
 
@@ -470,15 +470,6 @@ impl App {
 
     // ───────────────────────── Anomalías ─────────────────────────
     pub fn ui_anomalies(&mut self, ui: &mut egui::Ui) {
-        ui.horizontal(|ui| {
-            ui.heading("Anomalías de estructura");
-            let prev = self.anom_agent;
-            ui.selectable_value(&mut self.anom_agent, false, "Último escaneo de la app");
-            ui.selectable_value(&mut self.anom_agent, true, "Agente");
-            if prev != self.anom_agent || ui.button("Recargar").clicked() {
-                self.anoms_dirty = true;
-            }
-        });
         ui.weak("Lo que se sale de recurso\\USUARIO\\PGNDDHH\\CAJA\\*.pdf. Se detecta en cada escaneo; lo corregido pasa a «resuelta». Solo lectura: nunca se renombra ni se mueve nada en la red.");
         if self.anoms.is_empty() {
             ui.add_space(16.0);

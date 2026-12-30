@@ -157,6 +157,13 @@ CREATE TABLE IF NOT EXISTS anomalies(
   dir_mtime INTEGER, first_seen TEXT NOT NULL, last_seen TEXT NOT NULL, last_run INTEGER NOT NULL,
   resolved_at TEXT, PRIMARY KEY(kind, path));
 CREATE INDEX IF NOT EXISTS idx_anom_share ON anomalies(host, share, resolved_at);
+-- Subida a Azure: qué pasó con cada archivo y por qué.
+CREATE TABLE IF NOT EXISTS blob_state(
+  path TEXT PRIMARY KEY, file_id INTEGER NOT NULL, box_key TEXT NOT NULL, size INTEGER NOT NULL, mtime INTEGER NOT NULL,
+  target TEXT NOT NULL DEFAULT '', status TEXT NOT NULL, detail TEXT NOT NULL DEFAULT '', attempts INTEGER NOT NULL DEFAULT 0,
+  next_try INTEGER NOT NULL DEFAULT 0, sql_status TEXT NOT NULL DEFAULT '', current INTEGER NOT NULL DEFAULT 1,
+  updated_at TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS meta(key TEXT PRIMARY KEY, value TEXT NOT NULL);
 ";
 
 /// Columnas añadidas después de la primera versión: se agregan a bases SQLite ya existentes.
@@ -172,10 +179,11 @@ impl Store {
         if let Some(p) = path.parent() {
             std::fs::create_dir_all(p).with_context(|| format!("creando {}", p.display()))?;
         }
-        let conn = Connection::open(path).with_context(|| format!("abriendo {}", path.display()))?;
+        let mut conn = Connection::open(path).with_context(|| format!("abriendo {}", path.display()))?;
         conn.pragma_update(None, "journal_mode", "WAL")?;
         conn.pragma_update(None, "synchronous", "NORMAL")?;
         conn.busy_timeout(std::time::Duration::from_secs(10))?;
+        conn.set_transaction_behavior(rusqlite::TransactionBehavior::Immediate);
         conn.execute_batch(SCHEMA)?;
         for (table, column, decl) in MIGRATIONS {
             let exists = conn

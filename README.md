@@ -26,6 +26,17 @@ Estructura esperada: `\\servidor\recurso\USUARIO\PGNDDHH\CAJA\*.pdf`, con cajas 
 Ver [`packaging/LEEME.txt`](packaging/LEEME.txt) para el uso completo y [`packaging/config.ejemplo.toml`](packaging/config.ejemplo.toml)
 para la configuración.
 
+## Subida a Azure Blob
+
+El agente puede subir a un contenedor de Azure los PDF cuya caja esté en la tabla `planimetria`, como `<carpeta>/<caja PYS a 6 dígitos>/<nombre>.pdf`.
+
+1. Pestaña **Agente** → *Crear tablas NAS* (añade las columnas `BLOB_*`). El usuario SQL del agente necesita `SELECT` en `planimetria` y `empresa`.
+2. Pestaña **Azure**: pega la cadena de conexión (queda en el Administrador de credenciales de Windows; mejor un SAS con permisos leer, crear y listar), pulsa *Guardar y probar conexión* y elige la empresa.
+3. Para un piloto, escribe una caja en *Solo una caja*.
+4. Enciende el interruptor: primero se muestra un simulacro de lo que se subiría y lo que se retiene.
+
+Nunca se sobrescribe un blob existente. De una caja duplicada solo sube la copia con el PDF más reciente. Se retienen los PDF ilegibles o incompletos, en subcarpetas, modificados hace poco o sin número PYS válido.
+
 ## Compilar
 
 Requiere Rust estable (edición 2024) y el toolchain MSVC en Windows.

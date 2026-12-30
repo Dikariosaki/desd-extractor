@@ -2,6 +2,7 @@
 //! Corre como servicio de Windows (`install`) o en una consola (`run`).
 
 mod agent;
+mod uploader;
 
 use std::ffi::OsString;
 use std::path::PathBuf;
@@ -122,10 +123,9 @@ fn real_main() -> Result<()> {
             Ok(())
         }
         Cmd::Init { from } => {
-            let cfg = Config::load(&from)?.for_agent();
-            let dest = agent_config_path();
-            cfg.save(&dest)?;
-            println!("Configuración del agente escrita en {} (SQLite: {}). No contiene claves.", dest.display(), cfg.sqlite_path);
+            let cfg = Config::load(&from)?;
+            let dest = desd_core::setup::write_agent_config(&cfg)?;
+            println!("Configuración del agente escrita en {} (SQLite: {}). No contiene claves.", dest.display(), desd_core::config::agent_sqlite_path().display());
             Ok(())
         }
         Cmd::ResetSync => {

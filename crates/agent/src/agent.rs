@@ -186,11 +186,17 @@ fn sleep_or_stop(d: Duration, stop: &AtomicBool) -> bool {
     stop.load(Ordering::Relaxed)
 }
 
+/// Tomado mientras dura un ciclo; `true` = el último terminó bien y `NAS_FILE` está completa.
+pub static NAS_SYNC: std::sync::Mutex<bool> = std::sync::Mutex::new(false);
+
 /// Bucle principal. Con `once` hace un único ciclo y devuelve su resultado.
 pub fn run_loop(cfg_path: &Path, stop: Arc<AtomicBool>, once: bool) -> Result<()> {
     let mut status = Status { version: env!("CARGO_PKG_VERSION").into(), pid: std::process::id(), state: "iniciando".into(), started_at: now_str(), ..Default::default() };
     write_status(&status);
     log("INFO", format!("agente iniciado (pid {}), configuración {}", status.pid, cfg_path.display()));
+    if !once {
+        crate::uploader::spawn(cfg_path.to_path_buf(), stop.clone());
+    }
     let mut errors = 0u32;
     loop {
         if stop.load(Ordering::Relaxed) {
@@ -216,7 +222,13 @@ pub fn run_loop(cfg_path: &Path, stop: Arc<AtomicBool>, once: bool) -> Result<()
         status.next_run = None;
         write_status(&status);
         let t0 = std::time::Instant::now();
-        let result = cycle(cfg_path, &stop, &mut status);
+        let result = {
+            let mut synced = NAS_SYNC.lock().unwrap_or_else(|e| e.into_inner());
+            *synced = false;
+            let result = cycle(cfg_path, &stop, &mut status);
+            *synced = result.is_ok();
+            result
+        };
         status.duration_secs = Some(t0.elapsed().as_secs_f64());
         status.last_end = Some(now_str());
 
