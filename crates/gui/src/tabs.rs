@@ -9,12 +9,8 @@ use eframe::egui::{self, Color32, RichText};
 use egui_extras::{Column, TableBuilder};
 
 use crate::app::{App, LoginDialog, LoginPurpose, RevFilter};
+use crate::theme::pal;
 
-pub const GREEN: Color32 = Color32::from_rgb(120, 220, 140);
-pub const AMBER: Color32 = Color32::from_rgb(240, 190, 90);
-pub const RED: Color32 = Color32::from_rgb(240, 120, 120);
-pub const BLUE: Color32 = Color32::from_rgb(130, 180, 255);
-pub const GRAY: Color32 = Color32::from_rgb(160, 160, 160);
 
 pub fn n(i: i64) -> String {
     let s = i.abs().to_string();
@@ -32,25 +28,29 @@ fn o(v: Option<i32>) -> String {
     v.map(|x| n(x as i64)).unwrap_or_else(|| "NULL".into())
 }
 
+pub fn gb(bytes: u64) -> String {
+    format!("{:.1} GB", bytes as f64 / 1_073_741_824.0)
+}
+
 fn mb(bytes: u64) -> String {
     format!("{:.1} MB", bytes as f64 / 1_048_576.0)
 }
 
 fn action_color(a: Action) -> Color32 {
     match a {
-        Action::Update => GREEN,
-        Action::Skipped => AMBER,
-        Action::NoChange => GRAY,
-        Action::NoDbRow => BLUE,
-        Action::NoDisk => RED,
+        Action::Update => pal().green,
+        Action::Skipped => pal().amber,
+        Action::NoChange => pal().muted,
+        Action::NoDbRow => pal().accent,
+        Action::NoDisk => pal().red,
     }
 }
 
 fn sev_color(s: Severity) -> Color32 {
     match s {
-        Severity::Alta => RED,
-        Severity::Media => AMBER,
-        Severity::Baja => GRAY,
+        Severity::Alta => pal().red,
+        Severity::Media => pal().amber,
+        Severity::Baja => pal().muted,
     }
 }
 
@@ -111,9 +111,9 @@ impl App {
                 ui.horizontal(|ui| {
                     ui.add(egui::TextEdit::singleline(&mut self.regex_sample).desired_width(140.0));
                     match self.cfg.compiled_box_regex() {
-                        Ok(r) if r.is_match(&self.regex_sample) => ui.colored_label(GREEN, "coincide"),
-                        Ok(_) => ui.colored_label(AMBER, "no coincide"),
-                        Err(e) => ui.colored_label(RED, format!("regex inválida: {e}")),
+                        Ok(r) if r.is_match(&self.regex_sample) => ui.colored_label(pal().green, "coincide"),
+                        Ok(_) => ui.colored_label(pal().amber, "no coincide"),
+                        Err(e) => ui.colored_label(pal().red, format!("regex inválida: {e}")),
                     };
                 });
                 ui.end_row();
@@ -170,7 +170,7 @@ impl App {
                     ui.spinner();
                 }
                 if let Some((ok, m)) = &self.update.msg {
-                    ui.colored_label(if *ok { GREEN } else { RED }, m.as_str());
+                    ui.colored_label(if *ok { pal().green } else { pal().red }, m.as_str());
                 }
             });
             ui.weak("Solo se instalan paquetes firmados por los autores. Se conserva la versión anterior como *.exe.old.");
@@ -258,7 +258,7 @@ impl App {
                 }
             });
             if let Some((ok, m)) = &self.cfg_msg {
-                ui.colored_label(if *ok { GREEN } else { RED }, m.as_str());
+                ui.colored_label(if *ok { pal().green } else { pal().red }, m.as_str());
             }
         });
     }
@@ -290,7 +290,7 @@ impl App {
             ui.strong(format!("{} (caché: {})", n(s.files_done as i64), n(s.files_cached as i64)));
             ui.end_row();
             ui.label("Con error");
-            ui.colored_label(if s.files_failed > 0 { AMBER } else { Color32::WHITE }, n(s.files_failed as i64));
+            ui.colored_label(if s.files_failed > 0 { pal().amber } else { pal().text }, n(s.files_failed as i64));
             ui.label("Velocidad");
             ui.strong(format!("{:.0} archivos/s", s.files_per_sec));
             ui.end_row();
@@ -305,16 +305,16 @@ impl App {
         }
         match &self.last_summary {
             Some(Ok(sum)) if sum.cancelled => {
-                ui.colored_label(AMBER, "Escaneo cancelado: lo ya contado queda en caché, pero no se actualizaron los totales por caja.");
+                ui.colored_label(pal().amber, "Escaneo cancelado: lo ya contado queda en caché, pero no se actualizaron los totales por caja.");
             }
             Some(Ok(sum)) => {
                 ui.colored_label(
-                    GREEN,
+                    pal().green,
                     format!("Escaneo #{} completo en {:.0} s: {} cajas, {} PDFs, {} páginas, {} archivos con error.", sum.run.id, sum.elapsed.as_secs_f64(), n(sum.run.boxes), n(sum.run.files), n(sum.run.pages), n(sum.run.errors)),
                 );
             }
             Some(Err(e)) => {
-                ui.colored_label(RED, e.as_str());
+                ui.colored_label(pal().red, e.as_str());
             }
             None => {}
         }
@@ -399,14 +399,14 @@ impl App {
                     });
                     row.col(|ui| {
                         if b.error_files > 0 {
-                            ui.colored_label(AMBER, n(b.error_files));
+                            ui.colored_label(pal().amber, n(b.error_files));
                         } else {
                             ui.label("0");
                         }
                     });
                     row.col(|ui| {
                         if b.is_duplicate {
-                            ui.colored_label(AMBER, format!("SI ({})", b.locations_count)).on_hover_text(&b.other_paths);
+                            ui.colored_label(pal().amber, format!("SI ({})", b.locations_count)).on_hover_text(&b.other_paths);
                         } else {
                             ui.label("no");
                         }
@@ -455,7 +455,7 @@ impl App {
                         });
                         row.col(|ui| match &f.error {
                             Some(e) => {
-                                ui.colored_label(RED, format!("{}  —  {e}", f.path));
+                                ui.colored_label(pal().red, format!("{}  —  {e}", f.path));
                             }
                             None => {
                                 ui.label(&f.path);
@@ -584,8 +584,8 @@ impl App {
                     row.set_selected(self.anom_sel.as_ref().is_some_and(|(k, p)| *k == r.kind && *p == r.path));
                     let kind = r.kind();
                     row.col(|ui| {
-                        let c = kind.map(|k| sev_color(k.severity())).unwrap_or(GRAY);
-                        ui.colored_label(if r.active() { c } else { GRAY }, &r.severity);
+                        let c = kind.map(|k| sev_color(k.severity())).unwrap_or(pal().muted);
+                        ui.colored_label(if r.active() { c } else { pal().muted }, &r.severity);
                     });
                     row.col(|ui| {
                         let l = kind.map(|k| k.label()).unwrap_or(r.kind.as_str());
@@ -606,7 +606,7 @@ impl App {
                     });
                     row.col(|ui| {
                         if !r.suggestion.is_empty() {
-                            ui.colored_label(GREEN, &r.suggestion);
+                            ui.colored_label(pal().green, &r.suggestion);
                         }
                     });
                     row.col(|ui| {
@@ -764,7 +764,7 @@ impl App {
                         let bd = r.db_pages.map(i64::from).or(r.file_pages);
                         match bd {
                             Some(p) if p > 0 && p != r.pages_total => {
-                                ui.colored_label(RED, n(p));
+                                ui.colored_label(pal().red, n(p));
                             }
                             Some(p) => {
                                 ui.label(n(p));
@@ -774,7 +774,7 @@ impl App {
                     });
                     row.col(|ui| {
                         if let Some(d) = r.delta_items() {
-                            let c = if d > 0 { GREEN } else if d < 0 { RED } else { GRAY };
+                            let c = if d > 0 { pal().green } else if d < 0 { pal().red } else { pal().muted };
                             ui.colored_label(c, format!("{}{}", if d > 0 { "+" } else { "" }, n(d)));
                         }
                     });
@@ -971,9 +971,9 @@ impl App {
                 }
             });
             let color = match view.service.as_str() {
-                "en ejecución" => GREEN,
-                "detenido" => AMBER,
-                _ => GRAY,
+                "en ejecución" => pal().green,
+                "detenido" => pal().amber,
+                _ => pal().muted,
             };
             ui.horizontal(|ui| {
                 ui.label("Estado del servicio:");
@@ -997,9 +997,9 @@ impl App {
                         let dur = s.get("duration_secs").and_then(|v| v.as_f64()).map(|d| format!(" · {d:.1} s")).unwrap_or_default();
                         ui.colored_label(
                             match ok {
-                                Some(true) => GREEN,
-                                Some(false) => RED,
-                                None => GRAY,
+                                Some(true) => pal().green,
+                                Some(false) => pal().red,
+                                None => pal().muted,
                             },
                             format!("{}{dur}", g("last_end")),
                         );
@@ -1022,11 +1022,11 @@ impl App {
                         ui.end_row();
                     });
                     if let Some(e) = s.get("last_error").and_then(|v| v.as_str()) {
-                        ui.colored_label(RED, format!("Último error: {e}"));
+                        ui.colored_label(pal().red, format!("Último error: {e}"));
                     }
                     if let Some(w) = s.get("warnings").and_then(|v| v.as_array()) {
                         for w in w.iter().filter_map(|w| w.as_str()) {
-                            ui.colored_label(AMBER, format!("ATENCIÓN {w}"));
+                            ui.colored_label(pal().amber, format!("ATENCIÓN {w}"));
                         }
                     }
                     if let Some(r) = s.get("roots").and_then(|v| v.as_array()) {
@@ -1035,10 +1035,10 @@ impl App {
                         for r in r {
                             let label = r.get("label").and_then(|v| v.as_str()).unwrap_or("?");
                             if r.get("complete").and_then(|v| v.as_bool()).unwrap_or(false) {
-                                ui.colored_label(GREEN, format!("✔ {label}"));
+                                ui.colored_label(pal().green, format!("✔ {label}"));
                             } else {
                                 let e = r.get("error").and_then(|v| v.as_str()).unwrap_or("escaneo incompleto");
-                                ui.colored_label(RED, format!("✘ {label} — {e}"));
+                                ui.colored_label(pal().red, format!("✘ {label} — {e}"));
                             }
                         }
                     }
@@ -1094,7 +1094,7 @@ impl App {
             match d.purpose {
                 LoginPurpose::Apply => {
                     ui.add_space(6.0);
-                    ui.colored_label(AMBER, format!("Se actualizarán {} fila(s) de result_status (Δ páginas {}).", n(sel_rows as i64), n(sel_pages)));
+                    ui.colored_label(pal().amber, format!("Se actualizarán {} fila(s) de result_status (Δ páginas {}).", n(sel_rows as i64), n(sel_pages)));
                     ui.horizontal(|ui| {
                         ui.label("Escribe APLICAR para confirmar:");
                         ui.add(egui::TextEdit::singleline(&mut d.confirm).desired_width(110.0));
@@ -1102,7 +1102,7 @@ impl App {
                 }
                 LoginPurpose::Revert(id) => {
                     ui.add_space(6.0);
-                    ui.colored_label(AMBER, format!("Se restaurarán los valores ANTES de la aplicación #{id} (solo en filas que sigan con el valor aplicado)."));
+                    ui.colored_label(pal().amber, format!("Se restaurarán los valores ANTES de la aplicación #{id} (solo en filas que sigan con el valor aplicado)."));
                     ui.horizontal(|ui| {
                         ui.label("Escribe REVERTIR para confirmar:");
                         ui.add(egui::TextEdit::singleline(&mut d.confirm).desired_width(110.0));
@@ -1110,7 +1110,7 @@ impl App {
                 }
                 LoginPurpose::CreateNasTables => {
                     ui.add_space(6.0);
-                    ui.colored_label(AMBER, "Se crearán (solo si faltan) las tablas NAS_BOX y NAS_FILE y las vistas NAS_FILE_V y NAS_BOX_RESULT_V. No se modifica result_status ni ninguna tabla existente.");
+                    ui.colored_label(pal().amber, "Se crearán (solo si faltan) las tablas NAS_BOX y NAS_FILE y las vistas NAS_FILE_V y NAS_BOX_RESULT_V. No se modifica result_status ni ninguna tabla existente.");
                     ui.horizontal(|ui| {
                         ui.label("Escribe CREAR para confirmar:");
                         ui.add(egui::TextEdit::singleline(&mut d.confirm).desired_width(110.0));
@@ -1118,12 +1118,12 @@ impl App {
                 }
                 LoginPurpose::SyncNow => {
                     ui.add_space(6.0);
-                    ui.colored_label(AMBER, "Escanea la red y escribe SOLO en NAS_BOX / NAS_FILE (nunca en result_status). Necesita que las tablas ya existan.");
+                    ui.colored_label(pal().amber, "Escanea la red y escribe SOLO en NAS_BOX / NAS_FILE (nunca en result_status). Necesita que las tablas ya existan.");
                 }
                 _ => {}
             }
             if let Some(e) = &d.error {
-                ui.colored_label(RED, e.as_str());
+                ui.colored_label(pal().red, e.as_str());
             }
             ui.add_space(6.0);
             ui.horizontal(|ui| {
@@ -1182,8 +1182,8 @@ fn application_table(ui: &mut egui::Ui, id: &str, rows: &[ApplicationRow]) {
             body.rows(20.0, rows.len(), |mut row| {
                 let r = &rows[row.index()];
                 let col = match r.outcome.as_str() {
-                    "APLICADA" => GREEN,
-                    _ => RED,
+                    "APLICADA" => pal().green,
+                    _ => pal().red,
                 };
                 row.col(|ui| {
                     ui.label(&r.box_key);

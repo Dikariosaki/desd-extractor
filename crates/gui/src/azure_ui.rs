@@ -15,8 +15,10 @@ use desd_core::upload_store::{BlobState, BlobStatus};
 use eframe::egui::{self, RichText};
 use egui_extras::{Column, TableBuilder};
 
-use crate::app::{App, JobMsg, Tab};
-use crate::tabs::{n, open_folder, stamp, AMBER, BLUE, GRAY, GREEN, RED};
+use crate::app::{App, JobMsg, ProblemView, Tab};
+use crate::home::Overview;
+use crate::tabs::{gb, n, open_folder, stamp};
+use crate::theme::{self, pal, Tone};
 use crate::widgets::toggle;
 
 mod select;
@@ -30,11 +32,11 @@ pub enum Ask {
     Apply,
 }
 
-#[derive(Default, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 enum View {
-    #[default]
-    Select,
-    Review,
+    Destination,
+    Boxes,
+    Progress,
 }
 
 /// Lo que haría la subida con lo que hay ahora en SQL (antes de encenderla).
@@ -86,20 +88,17 @@ pub struct AzureTab {
     confirm: Option<Preview>,
     list: Option<(Instant, Vec<BlobState>)>,
     filter: String,
-    view: View,
+    view: Option<View>,
+    changing_key: bool,
     /// Número del último simulacro pedido.
     request: u64,
     select: select::SelectUi,
 }
 
-fn gb(bytes: u64) -> String {
-    format!("{:.1} GB", bytes as f64 / 1_073_741_824.0)
-}
-
 fn connection_info() -> Option<String> {
     let conn = parse_connection_string(&cred::load_azure().ok()?).ok()?;
     let expiry = conn.sas_expiry().map(|e| format!(" · vence {e}")).unwrap_or_default();
-    Some(format!("Guardada: cuenta {} · {}{expiry}", conn.account, conn.kind()))
+    Some(format!("Cuenta {} · {}{expiry}", conn.account, conn.kind()))
 }
 
 fn sql_client(cfg: &Config) -> anyhow::Result<SqlClient> {
@@ -174,9 +173,30 @@ impl App {
 
     /// Escribe sin más comprobaciones (lo confirmado en el simulacro).
     fn azure_write(&mut self) -> bool {
+        let cfg = self.azure.form.clone();
+        self.azure_store(&cfg)
+    }
+
+    /// Cambia un interruptor sobre lo ya guardado, sin arrastrar lo que esté a medio editar en el paso 1.
+    fn azure_patch(&mut self, change: impl Fn(&mut AzureConfig)) -> bool {
+        change(&mut self.azure.form);
+        match Config::load(&agent_config_path()) {
+            Ok(c) => {
+                let mut saved = c.azure;
+                change(&mut saved);
+                self.azure_store(&saved)
+            }
+            Err(e) => {
+                self.toast = Some((false, format!("No se pudo guardar: {e:#}")));
+                false
+            }
+        }
+    }
+
+    fn azure_store(&mut self, cfg: &AzureConfig) -> bool {
         self.overview_cache = None;
         self.overview_loading = false;
-        match Config::set_azure_in(&agent_config_path(), &self.azure.form) {
+        match Config::set_azure_in(&agent_config_path(), cfg) {
             Ok(()) => true,
             Err(e) => {
                 self.toast = Some((false, format!("No se pudo guardar: {e:#}")));
@@ -198,7 +218,7 @@ impl App {
             self.azure.request += 1;
             self.azure.working = None;
             self.azure.form.enabled = false;
-            if self.azure_save() {
+            if self.azure_patch(|a| a.enabled = false) {
                 self.toast = Some((true, "Subida a Azure apagada.".into()));
             }
             return;
@@ -238,7 +258,12 @@ impl App {
 
     pub fn azure_filter(&mut self, filter: String) {
         self.azure.filter = filter;
-        self.azure.view = View::Review;
+        self.azure.view = Some(View::Progress);
+    }
+
+    pub fn azure_show_boxes(&mut self) {
+        self.azure.view = Some(View::Boxes);
+        self.tab = Tab::Azure;
     }
 
     pub fn azure_msg(&mut self, m: AzureMsg) {
@@ -253,7 +278,8 @@ impl App {
                 self.azure.companies = companies;
             }
             AzureMsg::Preview(_, Ok(p)) => self.azure.confirm = Some(p),
-            AzureMsg::Preview(_, Err(e)) => self.azure.lines = vec![(false, format!("No se pudo calcular: {e}"))],
+            // En la barra de abajo: se ve en cualquier paso.
+            AzureMsg::Preview(_, Err(e)) => self.toast = Some((false, format!("No se pudo calcular: {e}"))),
             AzureMsg::Boxes(empresa, r) => {
                 if self.azure.form.empresa_id == Some(empresa) {
                     self.azure.select.loaded(r);
@@ -264,53 +290,145 @@ impl App {
 
     pub fn ui_azure(&mut self, ui: &mut egui::Ui) {
         self.azure_load();
+        let subtitle = "Copia a la nube los PDF de las cajas que elijas. Nunca reemplaza lo que ya está allá.";
         if !self.azure.loaded {
-            ui.heading("Subida a Azure");
-            ui.label("La subida la hace el agente: instálalo primero.");
-            if ui.button("Ir a la instalación").clicked() {
+            theme::title(ui, "Subir a Azure", "La subida la hace el agente: instálalo primero.");
+            ui.add_space(10.0);
+            if ui.add(theme::primary("Ir a la instalación")).clicked() {
                 self.tab = Tab::Wizard;
             }
             for (_, m) in &self.azure.lines {
-                ui.colored_label(RED, m);
+                ui.colored_label(pal().red, m);
             }
             return;
         }
         let o = self.overview(ui);
         let enabled = o.azure.as_ref().is_some_and(|a| a.enabled);
-        if o.azure.as_ref().is_some_and(|a| a.enabled && a.selection.is_empty()) {
-            ui.colored_label(AMBER, "Encendida, pero no hay ninguna caja marcada: no sube nada.");
-        }
         self.azure.form.enabled = enabled;
+        let ready = self.azure.connection_info.is_some() && self.azure.form.empresa_id.is_some();
+        // Se decide una sola vez: rellenar el paso 1 no debe saltar solo al 2 sin guardar.
+        let view = *self.azure.view.get_or_insert(if ready { View::Boxes } else { View::Destination });
+        let form = &self.azure.form;
+        let unsaved = o.azure.as_ref().is_some_and(|a| {
+            (&a.container, a.empresa_id, &a.prefix, a.settle_minutes) != (&form.container, form.empresa_id, &form.prefix, form.settle_minutes)
+        });
 
         ui.horizontal(|ui| {
-            ui.heading("Subida a Azure");
-            if toggle(ui, enabled).clicked() {
-                self.azure_toggle(!enabled);
-            }
-            ui.label(if enabled { RichText::new("Encendida").color(GREEN) } else { RichText::new("Apagada").color(GRAY) });
-            if let Some(w) = self.azure.working {
-                ui.spinner();
-                ui.label(w);
-            }
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Min), |ui| {
+                theme::card_frame().inner_margin(egui::Margin::symmetric(14, 6)).show(ui, |ui| {
+                    if toggle(ui, enabled).clicked() {
+                        self.azure_toggle(!enabled);
+                    }
+                    ui.label(theme::bold(if enabled { "Subida encendida" } else { "Subida apagada" }, 14.0));
+                });
+                if let Some(w) = self.azure.working {
+                    ui.label(w);
+                    ui.spinner();
+                }
+                ui.with_layout(egui::Layout::left_to_right(egui::Align::Min), |ui| theme::title(ui, "Subir a Azure", subtitle));
+            });
         });
+        if o.azure.as_ref().is_some_and(|a| a.enabled && a.selection.is_empty()) {
+            theme::banner(ui, Tone::Amber, "Encendida, pero no hay ninguna caja marcada: no sube nada.", "", None);
+        }
         let version = o.agent.status.as_ref().and_then(|s| s.get("version")).and_then(|v| v.as_str()).unwrap_or("");
         if !version.is_empty() && version != desd_core::update::CURRENT_VERSION {
-            ui.colored_label(AMBER, format!("El agente en marcha es {version} y esta aplicación {}: reinstálalo desde «Instalación» hasta entonces puede no subir lo que marques aquí.", desd_core::update::CURRENT_VERSION));
+            let text = format!("El agente en marcha es {version} y esta aplicación {}. Reinstálalo desde «Agente»: hasta entonces puede no subir lo que marques aquí.", desd_core::update::CURRENT_VERSION);
+            theme::banner(ui, Tone::Amber, "", &text, None);
+        }
+        if !o.azure_error.is_empty() {
+            theme::banner(ui, Tone::Red, "El agente no pudo subir", &o.azure_error, None);
         }
 
-        // Mientras se calcula o hay algo por confirmar no se toca nada más; apagar siempre se puede.
+        ui.add_space(4.0);
+        let done = o.count(BlobStatus::Subido) + o.count(BlobStatus::YaEstaba);
+        let total = done + o.count(BlobStatus::Pendiente) + o.count(BlobStatus::Error);
+        let errors = o.count(BlobStatus::Error);
+        let where_to = if self.azure.connection_info.is_none() {
+            "Falta la clave de conexión".to_string()
+        } else if self.azure.form.empresa_id.is_none() {
+            "Falta elegir la empresa".to_string()
+        } else {
+            let pending = if unsaved { " · sin guardar" } else { "" };
+            format!("{} / {}{pending}", self.azure.form.container.trim(), self.azure.form.prefix.trim())
+        };
+        let what = match self.azure.select.counts() {
+            Some((marked, all)) => format!("{marked} cajas marcadas de {all}"),
+            None if self.azure.form.selection.new_boxes => "Incluye las cajas nuevas".to_string(),
+            None => format!("{} cajas marcadas", self.azure.form.selection.marked.len()),
+        };
+        let how = if total == 0 {
+            "Todavía no hay nada en cola".to_string()
+        } else if errors == 0 {
+            format!("{} de {} PDF", n(done as i64), n(total as i64))
+        } else {
+            format!("{} de {} · {} con error", n(done as i64), n(total as i64), n(errors as i64))
+        };
+        ui.horizontal(|ui| {
+            let width = (ui.available_width() - 2.0 * ui.spacing().item_spacing.x) / 3.0;
+            let steps = [
+                (View::Destination, "¿A dónde se suben?", where_to, ready && !unsaved),
+                (View::Boxes, "¿Qué cajas se suben?", what, !self.azure.form.selection.is_empty()),
+                (View::Progress, "¿Cómo va?", how, false),
+            ];
+            for (i, (target, title, summary, ok)) in steps.into_iter().enumerate() {
+                if theme::step(ui, width, i + 1, title, &summary, view == target, ok).clicked() {
+                    self.azure.view = Some(target);
+                }
+            }
+        });
+        ui.add_space(4.0);
+
+        // Mientras se calcula o hay algo por confirmar no se toca nada más.
         let busy = self.azure.working.is_some() || self.azure.confirm.is_some();
-        ui.add_enabled_ui(!busy, |ui| {
-        egui::CollapsingHeader::new("Conexión y destino").default_open(self.azure.connection_info.is_none() || self.azure.form.empresa_id.is_none()).show(ui, |ui| {
-            egui::Grid::new("azure_form").num_columns(2).spacing([14.0, 8.0]).show(ui, |ui| {
-                ui.label("Cadena de conexión");
+        match view {
+            View::Destination => {
+                egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
+                    ui.add_enabled_ui(!busy, |ui| self.ui_azure_destination(ui));
+                });
+            }
+            View::Boxes => {
+                ui.add_enabled_ui(!busy, |ui| self.ui_select(ui));
+            }
+            View::Progress => self.ui_azure_progress(ui, &o),
+        }
+        self.ui_azure_confirm(ui);
+    }
+
+    fn ui_azure_destination(&mut self, ui: &mut egui::Ui) {
+        let p = pal();
+        ui.spacing_mut().item_spacing.y = 10.0;
+        let mut test = false;
+        theme::card(ui, |ui| {
+            ui.label(theme::bold("Conexión con Azure", 15.0));
+            ui.horizontal(|ui| {
+                let azure = self.azure.lines.iter().find(|l| l.1.starts_with("Azure"));
+                match (&self.azure.connection_info, azure) {
+                    (None, _) => theme::pill(ui, Tone::Gray, "Sin clave"),
+                    (Some(_), Some((true, _))) => theme::pill(ui, Tone::Green, "Conectado"),
+                    (Some(_), Some((false, _))) => theme::pill(ui, Tone::Red, "No conecta"),
+                    (Some(_), None) => theme::pill(ui, Tone::Blue, "Clave guardada"),
+                };
+                ui.label(self.azure.connection_info.as_deref().unwrap_or("Pega la clave para empezar."));
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if self.azure.connection_info.is_some() && ui.button(if self.azure.changing_key { "No cambiar" } else { "Cambiar clave" }).clicked() {
+                        self.azure.changing_key = !self.azure.changing_key;
+                        self.azure.connection_input.clear();
+                    }
+                    test = ui.add_enabled(self.azure.working.is_none(), egui::Button::new("Guardar y probar")).clicked();
+                });
+            });
+            if self.azure.connection_info.is_none() || self.azure.changing_key {
                 ui.horizontal(|ui| {
-                    ui.add(egui::TextEdit::singleline(&mut self.azure.connection_input).password(true).desired_width(380.0).hint_text("pega aquí la del Blob (clave o SAS)"));
+                    let width = (ui.available_width() - 260.0).clamp(200.0, 480.0);
+                    ui.add(egui::TextEdit::singleline(&mut self.azure.connection_input).password(true).desired_width(width).margin(egui::Margin::symmetric(10, 6)).hint_text("pega aquí la del Blob (clave o SAS)"));
                     if ui.add_enabled(!self.azure.connection_input.trim().is_empty(), egui::Button::new("Guardar clave")).clicked() {
                         let text = std::mem::take(&mut self.azure.connection_input);
                         match parse_connection_string(&text).and_then(|_| cred::store_azure(&text)) {
                             Ok(()) => {
                                 self.azure.connection_info = connection_info();
+                                self.azure.changing_key = false;
+                                self.azure.lines.clear();
                                 self.toast = Some((true, "Cadena guardada en el Administrador de credenciales de Windows.".into()));
                             }
                             Err(e) => {
@@ -319,117 +437,137 @@ impl App {
                             }
                         }
                     }
+                    if self.azure.connection_info.is_some() && ui.button("Borrar la guardada").clicked() {
+                        self.azure_toggle(false);
+                        let _ = cred::delete_azure();
+                        self.azure.connection_info = connection_info();
+                        self.azure.changing_key = false;
+                        self.azure.lines.clear();
+                    }
                 });
-                ui.end_row();
-                ui.label("");
-                ui.horizontal(|ui| match self.azure.connection_info.clone() {
-                    Some(info) => {
-                        ui.colored_label(GREEN, info);
-                        if ui.small_button("Borrar").clicked() {
-                            self.azure_toggle(false);
-                            let _ = cred::delete_azure();
-                            self.azure.connection_info = connection_info();
+            }
+            ui.label(RichText::new("La clave es la «cadena de conexión» (o SAS) del almacenamiento; la entrega quien administra Azure. Recomendado: un SAS solo con permisos de leer, crear y listar. Se guarda protegida en Windows y no vuelve a mostrarse.").size(12.5).color(p.muted));
+            for (ok, m) in &self.azure.lines {
+                ui.colored_label(if *ok { p.green } else { p.red }, m);
+            }
+        });
+
+        theme::card(ui, |ui| {
+            ui.label(theme::bold("Carpeta de destino", 15.0));
+            ui.columns(3, |col| {
+                field(&mut col[0], "Contenedor", "La carpeta principal en Azure.", |ui| {
+                    ui.add(egui::TextEdit::singleline(&mut self.azure.form.container).desired_width(f32::INFINITY).margin(egui::Margin::symmetric(10, 6)));
+                });
+                field(&mut col[1], "Empresa", "De su planimetría salen los números de caja PYS.", |ui| {
+                    let current = self.azure.form.empresa_id;
+                    let shown = match current {
+                        Some(id) => self.azure.companies.iter().find(|c| c.0 == id).map_or_else(|| format!("empresa {id}"), |c| c.1.clone()),
+                        None => "Elegir…".into(),
+                    };
+                    egui::ComboBox::from_id_salt("azure_company").selected_text(shown).width(ui.available_width()).show_ui(ui, |ui| {
+                        if self.azure.companies.is_empty() {
+                            ui.label("Pulsa «Probar conexión» para cargar la lista.");
                         }
-                    }
-                    None => {
-                        ui.weak("Sin guardar. Recomendado: un SAS solo con permisos de leer, crear y listar.");
-                    }
-                });
-                ui.end_row();
-                ui.label("Contenedor");
-                ui.add(egui::TextEdit::singleline(&mut self.azure.form.container).desired_width(220.0));
-                ui.end_row();
-                ui.label("Empresa (planimetría)");
-                let current = self.azure.form.empresa_id;
-                let shown = match current {
-                    Some(id) => self.azure.companies.iter().find(|c| c.0 == id).map_or_else(|| format!("empresa {id}"), |c| c.1.clone()),
-                    None => "Elegir…".into(),
-                };
-                egui::ComboBox::from_id_salt("azure_company").selected_text(shown).width(260.0).show_ui(ui, |ui| {
-                    if self.azure.companies.is_empty() {
-                        ui.label("Pulsa «Probar conexión» para cargar la lista.");
-                    }
-                    for (id, name) in self.azure.companies.clone() {
-                        if ui.selectable_label(current == Some(id), &name).clicked() && current != Some(id) {
-                            // Los números de caja PYS son de cada empresa: la selección anterior no sirve.
-                            self.azure.form.selection = Default::default();
-                            self.azure.select.reset(Default::default());
-                            self.azure.form.empresa_id = Some(id);
-                            self.azure.form.prefix = name;
+                        for (id, name) in self.azure.companies.clone() {
+                            if ui.selectable_label(current == Some(id), &name).clicked() && current != Some(id) {
+                                // Los números de caja PYS son de cada empresa: la selección anterior no sirve.
+                                self.azure.form.selection = Default::default();
+                                self.azure.select.reset(Default::default());
+                                self.azure.form.empresa_id = Some(id);
+                                self.azure.form.prefix = name;
+                            }
                         }
-                    }
+                    });
                 });
-                ui.end_row();
-                ui.label("Carpeta destino");
-                ui.add(egui::TextEdit::singleline(&mut self.azure.form.prefix).desired_width(220.0));
-                ui.end_row();
-                ui.label("Espera antes de subir");
-                ui.add(egui::DragValue::new(&mut self.azure.form.settle_minutes).range(1..=1440).suffix(" min sin cambios"));
-                ui.end_row();
+                field(&mut col[2], "Carpeta de la empresa", "Se crea dentro del contenedor.", |ui| {
+                    ui.add(egui::TextEdit::singleline(&mut self.azure.form.prefix).desired_width(f32::INFINITY).margin(egui::Margin::symmetric(10, 6)));
+                });
             });
-            let example = format!("{}/{}/000123/10001.pdf", self.azure.form.container.trim(), self.azure.form.prefix.trim()).replace("//", "/");
-            ui.weak(format!("Quedará como: {example}"));
-            ui.horizontal(|ui| {
-                if ui.button("Guardar").clicked() && self.azure_save() && self.toast.as_ref().is_none_or(|t| t.0) {
-                    self.toast = Some((true, "Guardado.".into()));
-                }
-                if ui.add_enabled(self.azure.working.is_none(), egui::Button::new("Guardar y probar conexión")).clicked() && self.azure_save() {
+            ui.add_space(4.0);
+            ui.label(theme::bold("Así quedará cada archivo:", 12.5).color(p.muted));
+            egui::Frame::new().fill(p.bg).corner_radius(10).inner_margin(egui::Margin::symmetric(14, 10)).show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.horizontal_wrapped(|ui| {
+                    let prefix = self.azure.form.prefix.trim_matches(['/', ' ']);
+                    let parts = [(self.azure.form.container.trim(), "contenedor"), (prefix, "empresa"), ("000123", "caja PYS"), ("10001.pdf", "mismo nombre del NAS")];
+                    for (i, (value, caption)) in parts.into_iter().enumerate() {
+                        if i > 0 {
+                            ui.label(RichText::new("/").size(16.0).color(p.muted));
+                        }
+                        ui.vertical(|ui| {
+                            ui.spacing_mut().item_spacing.y = 2.0;
+                            theme::pill(ui, Tone::Blue, if value.is_empty() { "—" } else { value });
+                            ui.label(RichText::new(caption).size(11.5).color(p.muted));
+                        });
+                    }
+                });
+            });
+        });
+
+        theme::card(ui, |ui| {
+            ui.label(theme::bold("Cuándo subir", 15.0));
+            ui.horizontal_wrapped(|ui| {
+                ui.label("Esperar");
+                ui.add(egui::DragValue::new(&mut self.azure.form.settle_minutes).range(1..=1440).suffix(" min"));
+                ui.label("sin cambios antes de subir un PDF");
+                ui.weak("· así no se sube uno a medio escanear.");
+            });
+        });
+
+        let mut next = false;
+        ui.horizontal(|ui| ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            next = ui.add_enabled(self.azure.form.empresa_id.is_some(), theme::primary("Guardar y seguir a las cajas →")).clicked();
+        }));
+
+        if next || test {
+            self.toast = None;
+            if self.azure_save() {
+                if test {
                     self.azure.working = Some("Probando…");
                     let tx = self.tx.clone();
                     std::thread::spawn(move || {
                         let _ = tx.send(JobMsg::Azure(test_everything()));
                     });
                 }
-            });
-        });
-        });
-        for (ok, m) in &self.azure.lines {
-            ui.colored_label(if *ok { GREEN } else { RED }, m);
-        }
-
-        ui.separator();
-        let done = o.count(BlobStatus::Subido) + o.count(BlobStatus::YaEstaba);
-        let waiting = o.count(BlobStatus::Pendiente) + o.count(BlobStatus::Error);
-        if done + waiting > 0 {
-            ui.add(egui::ProgressBar::new(done as f32 / (done + waiting) as f32).text(format!(
-                "{} de {} en Azure · faltan {}",
-                n(done as i64),
-                n((done + waiting) as i64),
-                gb(o.bytes(BlobStatus::Pendiente) + o.bytes(BlobStatus::Error))
-            )));
-        }
-        ui.horizontal_wrapped(|ui| {
-            for s in BlobStatus::ALL {
-                let color = match s {
-                    BlobStatus::Subido | BlobStatus::YaEstaba => GREEN,
-                    BlobStatus::Pendiente => BLUE,
-                    BlobStatus::Retenido => AMBER,
-                    _ => RED,
-                };
-                if o.count(s) > 0 {
-                    ui.colored_label(color, format!("{}: {}", s.label(), n(o.count(s) as i64)));
-                    ui.add_space(8.0);
+                if next {
+                    self.azure.view = Some(View::Boxes);
+                    if self.toast.is_none() {
+                        self.toast = Some((true, "Destino guardado.".into()));
+                    }
                 }
             }
-        });
-        if !o.azure_state.is_empty() {
-            ui.weak(format!("Agente: {} · última pasada {}", o.azure_state, if o.azure_last.is_empty() { "—" } else { &o.azure_last }));
         }
-        if !o.azure_error.is_empty() {
-            ui.colored_label(RED, &o.azure_error);
-        }
-        ui.horizontal(|ui| {
-            ui.selectable_value(&mut self.azure.view, View::Select, "Qué subir");
-            ui.selectable_value(&mut self.azure.view, View::Review, "Por revisar");
-        });
-        match self.azure.view {
-            View::Select => {
-                let busy = self.azure.working.is_some() || self.azure.confirm.is_some();
-                ui.add_enabled_ui(!busy, |ui| self.ui_select(ui));
+    }
+
+    fn ui_azure_progress(&mut self, ui: &mut egui::Ui, o: &Overview) {
+        theme::card(ui, |ui| {
+            let done = o.count(BlobStatus::Subido) + o.count(BlobStatus::YaEstaba);
+            let waiting = o.count(BlobStatus::Pendiente) + o.count(BlobStatus::Error);
+            if done + waiting > 0 {
+                let share = done as f32 / (done + waiting) as f32;
+                theme::progress(ui, share);
+                ui.label(format!(
+                    "{} de {} PDF ya están en Azure · faltan {}",
+                    n(done as i64),
+                    n((done + waiting) as i64),
+                    gb(o.bytes(BlobStatus::Pendiente) + o.bytes(BlobStatus::Error))
+                ));
+            } else {
+                ui.weak("Todavía no hay PDF en cola.");
             }
-            View::Review => self.ui_azure_list(ui),
-        }
-        self.ui_azure_confirm(ui);
+            ui.horizontal_wrapped(|ui| {
+                for s in BlobStatus::ALL {
+                    if o.count(s) > 0 {
+                        theme::pill(ui, tone(s), &format!("{}: {}", s.label(), n(o.count(s) as i64)));
+                    }
+                }
+            });
+            if !o.azure_state.is_empty() {
+                ui.weak(format!("Agente: {} · última pasada {}", o.azure_state, if o.azure_last.is_empty() { "—" } else { &o.azure_last }));
+            }
+        });
+        ui.add_space(4.0);
+        theme::card(ui, |ui| self.ui_azure_list(ui));
     }
 
     fn ui_azure_list(&mut self, ui: &mut egui::Ui) {
@@ -438,12 +576,13 @@ impl App {
             let rows = if db.exists() { Store::open(&db).and_then(|s| s.blob_problems(100_000)).unwrap_or_default() } else { Vec::new() };
             self.azure.list = Some((Instant::now(), rows));
         }
-        ui.add_space(6.0);
         let mut export = false;
         ui.horizontal(|ui| {
-            ui.strong("Lo que no está en Azure o hay que revisar");
-            ui.add(egui::TextEdit::singleline(&mut self.azure.filter).desired_width(220.0).hint_text("caja, ruta o motivo"));
-            export = ui.button("Exportar CSV").clicked();
+            ui.label(theme::bold("Lo que no está en Azure o hay que revisar", 15.0));
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                export = ui.button("Exportar CSV").clicked();
+                ui.add(egui::TextEdit::singleline(&mut self.azure.filter).desired_width(220.0).margin(egui::Margin::symmetric(10, 6)).hint_text("caja, ruta o motivo"));
+            });
         });
         let f = self.azure.filter.trim().to_lowercase();
         let Some((_, all)) = &self.azure.list else { return };
@@ -471,24 +610,23 @@ impl App {
         }
         TableBuilder::new(ui)
             .id_salt("azure_problems")
-            .striped(true)
-            .resizable(true)
-            .column(Column::auto().at_least(120.0))
-            .column(Column::initial(320.0).at_least(150.0).clip(true))
+            .cell_layout(egui::Layout::left_to_right(egui::Align::Center))
+            .column(Column::auto().at_least(130.0))
+            .column(Column::initial(300.0).at_least(150.0).clip(true))
             .column(Column::auto().at_least(80.0))
             .column(Column::remainder().clip(true))
-            .header(20.0, |mut h| {
+            .header(28.0, |mut h| {
                 for t in ["Estado", "Motivo", "Caja", "Archivo"] {
                     h.col(|ui| {
-                        ui.strong(t);
+                        ui.label(theme::bold(t, 12.0).color(pal().muted));
                     });
                 }
             })
             .body(|body| {
-                body.rows(20.0, rows.len(), |mut row| {
+                body.rows(30.0, rows.len(), |mut row| {
                     let r = rows[row.index()];
                     row.col(|ui| {
-                        ui.label(r.status.label());
+                        theme::pill(ui, tone(r.status), r.status.label());
                     });
                     row.col(|ui| {
                         ui.label(&r.detail).on_hover_text(&r.detail);
@@ -497,53 +635,76 @@ impl App {
                         ui.label(&r.box_key);
                     });
                     row.col(|ui| {
-                        ui.label(&r.path).on_hover_text(&r.path);
+                        ui.label(RichText::new(&r.path).monospace()).on_hover_text(&r.path);
                     });
                 });
             });
     }
 
     fn ui_azure_confirm(&mut self, ui: &mut egui::Ui) {
-        let Some(p) = &self.azure.confirm else { return };
-        let destination = format!("{}/{}/…", p.cfg.container.trim(), p.cfg.prefix.trim_matches(['/', ' ']));
+        let Some(preview) = &self.azure.confirm else { return };
+        let p = pal();
+        let destination = format!("{} / {} / [caja PYS] / archivo.pdf", preview.cfg.container.trim(), preview.cfg.prefix.trim_matches(['/', ' ']));
+        #[derive(PartialEq)]
+        enum Answer {
+            Yes,
+            No,
+            Folders,
+        }
         let mut answer = None;
-        let (title, button) = match p.ask {
-            Ask::Enable => ("¿Encender la subida a Azure?", "Encender"),
-            Ask::Apply if self.azure.form.enabled => ("¿Subir esta selección?", "Subir esta selección"),
-            Ask::Apply => ("¿Guardar esta selección?", "Guardar (la subida sigue apagada)"),
+        let (title, button) = match preview.ask {
+            Ask::Enable => ("Revisa antes de encender", "Encender la subida"),
+            Ask::Apply if self.azure.form.enabled => ("Revisa antes de subir", "Subir esta selección"),
+            Ask::Apply => ("Revisa antes de guardar", "Guardar (sigue apagada)"),
         };
-        egui::Window::new(title).collapsible(false).resizable(false).anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0]).show(ui.ctx(), |ui| {
-            ui.label(RichText::new(format!("Se subirían {} PDFs ({}) de {} cajas.", n(p.files as i64), gb(p.bytes), n(p.boxes as i64))).strong());
-            ui.label(format!("Destino: {destination}"));
-            if p.cfg.selection.is_empty() {
-                ui.colored_label(AMBER, "No has marcado ninguna caja: no se subirá nada.");
-            }
-            ui.label(if p.cfg.upload_duplicates { "Cajas duplicadas: sube la copia con más PDF." } else { "Cajas duplicadas: no se suben." });
-            if !p.held.is_empty() {
-                ui.add_space(6.0);
-                ui.label("No se suben:");
-                for (reason, count) in &p.held {
-                    ui.label(format!("  • {}: {}", reason, n(*count as i64)));
-                }
-            }
-            ui.add_space(6.0);
-            ui.weak("Nunca se sobrescribe lo que ya esté en Azure. Los que ya existan no se vuelven a subir.");
-            ui.horizontal(|ui| {
-                if ui.button(button).clicked() {
-                    answer = Some(true);
-                }
-                if ui.button("Cancelar").clicked() {
-                    answer = Some(false);
-                }
+        let held: usize = preview.held.iter().map(|h| h.1).sum();
+        let frame = theme::card_frame().corner_radius(14).inner_margin(egui::Margin::symmetric(24, 20));
+        let modal = egui::Modal::new(egui::Id::unique("azure_confirm")).frame(frame).show(ui.ctx(), |ui| {
+            ui.set_width(560.0);
+            ui.spacing_mut().item_spacing.y = 10.0;
+            let subtitle = if self.azure.form.enabled { "Nada cambia hasta que confirmes." } else { "La subida está apagada: todavía no se sube nada." };
+            theme::title(ui, title, subtitle);
+            ui.columns(3, |col| {
+                stat(&mut col[0], &n(preview.files as i64), "PDF que se subirán");
+                stat(&mut col[1], &n(preview.boxes as i64), "cajas PYS");
+                stat(&mut col[2], &select::size(preview.bytes), "en total");
             });
+            ui.label(theme::bold("Destino", 14.0));
+            ui.label(RichText::new(&destination).monospace());
+            ui.weak(if preview.cfg.upload_duplicates { "Cajas duplicadas: sube la copia con más PDF." } else { "Cajas duplicadas: no se suben." });
+            if preview.cfg.selection.is_empty() {
+                theme::banner(ui, Tone::Amber, "No has marcado ninguna caja: no se subirá nada.", "", None);
+            }
+            if held > 0 {
+                let reasons: Vec<String> = preview.held.iter().map(|(reason, count)| format!("• {reason}: {}", n(*count as i64))).collect();
+                let folders = preview.held.iter().any(|h| h.0.to_lowercase().contains("duplicada")).then_some("Ver carpetas");
+                if theme::banner(ui, Tone::Amber, &format!("{} PDF no se subirán", n(held as i64)), &reasons.join("\n"), folders) {
+                    answer = Some(Answer::Folders);
+                }
+            }
+            ui.label(RichText::new("Nada de lo que ya esté en Azure se reemplaza ni se vuelve a subir.").size(12.5).color(p.muted));
+            ui.horizontal(|ui| ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if ui.add(theme::primary(button)).clicked() {
+                    answer = Some(Answer::Yes);
+                }
+                if ui.add(egui::Button::new("Cancelar").min_size(egui::vec2(0.0, 36.0))).clicked() {
+                    answer = Some(Answer::No);
+                }
+            }));
         });
-        if let Some(yes) = answer {
-            let Some(p) = self.azure.confirm.take() else { return };
-            if yes {
-                let enabled = p.ask == Ask::Enable || self.azure.form.enabled;
-                self.azure.select.draft = p.cfg.selection.clone();
+        if answer.is_none() && modal.should_close() {
+            answer = Some(Answer::No);
+        }
+        let Some(answer) = answer else { return };
+        let Some(preview) = self.azure.confirm.take() else { return };
+        match answer {
+            Answer::No => {}
+            Answer::Folders => self.show_problems(ProblemView::Duplicates),
+            Answer::Yes => {
+                let enabled = preview.ask == Ask::Enable || self.azure.form.enabled;
+                self.azure.select.draft = preview.cfg.selection.clone();
                 self.azure.select.invalidate();
-                self.azure.form = p.cfg;
+                self.azure.form = preview.cfg;
                 self.azure.form.enabled = enabled;
                 if self.azure_write() {
                     let msg = if enabled { "Guardado: el agente empieza en unos segundos." } else { "Selección guardada. Enciende la subida cuando quieras." };
@@ -552,4 +713,31 @@ impl App {
             }
         }
     }
+}
+
+fn tone(s: BlobStatus) -> Tone {
+    match s {
+        BlobStatus::Subido | BlobStatus::YaEstaba => Tone::Green,
+        BlobStatus::Pendiente => Tone::Blue,
+        BlobStatus::Retenido => Tone::Amber,
+        _ => Tone::Red,
+    }
+}
+
+/// Campo del formulario: nombre, control y para qué sirve.
+fn field(ui: &mut egui::Ui, label: &str, hint: &str, add: impl FnOnce(&mut egui::Ui)) {
+    ui.spacing_mut().item_spacing.y = 4.0;
+    ui.label(theme::bold(label, 13.0));
+    add(ui);
+    ui.add(egui::Label::new(RichText::new(hint).size(12.0).color(pal().muted)).wrap());
+}
+
+/// Número grande del resumen antes de confirmar.
+fn stat(ui: &mut egui::Ui, value: &str, caption: &str) {
+    egui::Frame::new().fill(pal().bg).corner_radius(10).inner_margin(egui::Margin::symmetric(14, 10)).show(ui, |ui| {
+        ui.set_width(ui.available_width());
+        ui.spacing_mut().item_spacing.y = 0.0;
+        ui.label(theme::bold(value, 26.0));
+        ui.weak(caption);
+    });
 }

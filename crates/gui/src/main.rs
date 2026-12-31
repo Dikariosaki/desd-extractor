@@ -5,6 +5,7 @@ mod azure_ui;
 mod home;
 mod problems;
 mod tabs;
+mod theme;
 mod widgets;
 mod wizard;
 

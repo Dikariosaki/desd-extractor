@@ -52,6 +52,19 @@ pub fn pys_range(from: &str, to: &str) -> Option<RangeInclusive<u64>> {
     Some(a.min(b)..=a.max(b))
 }
 
+/// Cómo está una caja, para darle color en la tabla.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RowKind {
+    /// Falta subirla.
+    Pending,
+    /// Ya está en Azure.
+    InAzure,
+    /// Toda o parte de la caja no se sube.
+    Held,
+    /// Hay archivos distintos de los que están en Azure.
+    Problem,
+}
+
 /// Una fila de la tabla «qué subir»: una caja PYS, o una caja del NAS que todavía no tiene número PYS.
 #[derive(Debug, Clone)]
 pub struct BoxRow {
@@ -62,7 +75,10 @@ pub struct BoxRow {
     pub files: usize,
     pub bytes: u64,
     pub duplicated: bool,
+    /// Una de sus cajas del NAS que está en más de una carpeta (para ir a compararlas).
+    pub duplicated_proc: Option<String>,
     pub note: String,
+    pub kind: RowKind,
 }
 
 #[derive(Default)]
@@ -77,6 +93,7 @@ struct Acc {
     held: usize,
     reason: Option<Hold>,
     dup_hold: bool,
+    dup_hold_proc: Option<String>,
 }
 
 /// Resume el plan por caja. Las filas con número PYS van primero y en orden numérico.
@@ -89,6 +106,9 @@ pub fn box_rows(planned: &[Planned], states: &HashMap<String, BlobState>, contai
             None => (true, 0, proc.clone()),
         };
         let a = &mut acc.entry(key).or_insert_with(|| (p.pys.clone(), Acc::default())).1;
+        if matches!(p.decision, Decision::Hold(Hold::DuplicadaNoElegida | Hold::DuplicadaEmpate | Hold::DuplicadaApagada)) {
+            a.dup_hold_proc.get_or_insert_with(|| proc.clone());
+        }
         a.procs.insert(proc.clone());
         a.folders.entry(proc).or_default().insert(p.file.box_path.clone());
         a.total = (a.total.0 + 1, a.total.1 + p.file.size);
@@ -120,6 +140,8 @@ pub fn box_rows(planned: &[Planned], states: &HashMap<String, BlobState>, contai
     acc.into_values()
         .map(|(pys, a)| {
             let duplicated = a.dup_hold || a.folders.values().any(|f| f.len() > 1);
+            let shared = a.folders.iter().filter(|(_, f)| f.len() > 1).map(|(proc, _)| proc).min();
+            let duplicated_proc = shared.cloned().or(a.dup_hold_proc.clone());
             let reason = a.reason.map_or("", Hold::label);
             let note = if pys.is_none() {
                 reason.to_string()
@@ -147,8 +169,17 @@ pub fn box_rows(planned: &[Planned], states: &HashMap<String, BlobState>, contai
                 }
                 note
             };
+            let kind = if a.up_different > 0 {
+                RowKind::Problem
+            } else if pys.is_none() || a.held > 0 || (duplicated && !upload_duplicates) || (a.up.0 == 0 && a.in_azure == 0) {
+                RowKind::Held
+            } else if a.up_in_azure == a.up.0 {
+                RowKind::InAzure
+            } else {
+                RowKind::Pending
+            };
             let (files, bytes) = if pys.is_some() { a.up } else { a.total };
-            BoxRow { pys, procs: a.procs.into_iter().collect(), files, bytes, duplicated, note }
+            BoxRow { pys, procs: a.procs.into_iter().collect(), files, bytes, duplicated, duplicated_proc, note, kind }
         })
         .collect()
 }
@@ -201,6 +232,7 @@ mod tests {
         assert_eq!((rows[0].files, rows[0].duplicated), (0, true));
         assert_eq!((rows[1].files, rows[1].note.as_str()), (1, "Pendiente"));
         assert_eq!(rows[2].procs, vec!["A0003".to_string()]);
+        assert_eq!(rows.iter().map(|r| r.kind).collect::<Vec<_>>(), vec![RowKind::Held, RowKind::Pending, RowKind::Held]);
         let on = PlanOptions { upload_duplicates: true, ..opts };
         let rows = box_rows(&plan(&files, &inventory, &on), &HashMap::new(), "c", true);
         assert_eq!((rows[0].files, rows[0].note.as_str()), (2, "Duplicada · Pendiente"));

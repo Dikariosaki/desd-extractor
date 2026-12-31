@@ -14,6 +14,8 @@ use desd_core::update::{self, Installed, Release};
 use desd_core::upload_store::DuplicateCopy;
 use eframe::egui;
 
+use crate::theme::{self, pal};
+
 /// Vista dentro de la pestaña Problemas.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum ProblemView {
@@ -209,7 +211,7 @@ pub struct App {
 
 impl App {
     pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
-        cc.egui_ctx.set_visuals(egui::Visuals::dark());
+        theme::init(&cc.egui_ctx);
         let cfg_path = default_config_path();
         // Sin configuración propia, se parte del config.toml que venga junto al programa (para distribuir ya prellenado).
         let beside = std::env::current_exe().ok().map(|e| e.with_file_name("config.toml")).filter(|p| !cfg_path.exists() && p.exists());
@@ -652,39 +654,12 @@ impl eframe::App for App {
 
     fn ui(&mut self, root: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = root.ctx().clone();
-        egui::Panel::top("tabs").show(root, |ui| {
-            ui.horizontal(|ui| {
-                for (t, label) in [
-                    (Tab::Home, "Inicio"),
-                    (Tab::Anomalies, "Problemas"),
-                    (Tab::Azure, "Azure"),
-                    (Tab::Scan, "Escaneo"),
-                    (Tab::Config, "Configuración"),
-                    (Tab::Wizard, "Instalación"),
-                    (Tab::Agent, "Agente"),
-                ] {
-                    ui.selectable_value(&mut self.tab, t, label);
-                }
-                ui.separator();
-                ui.menu_button("Avanzado", |ui| {
-                    for (t, label) in [
-                        (Tab::Trace, "Traza"),
-                        (Tab::Review, "Revisión de result_status (ANTES → DESPUÉS)"),
-                        (Tab::Apply, "Aplicar"),
-                        (Tab::History, "Historial"),
-                    ] {
-                        if ui.selectable_value(&mut self.tab, t, label).clicked() {
-                            ui.close();
-                        }
-                    }
-                });
-            });
-        });
+        self.ui_sidebar(root);
 
         if let Some(rel) = self.update.latest.clone().filter(|_| !self.update.dismissed) {
             egui::Panel::top("update").show(root, |ui| {
                 ui.horizontal(|ui| {
-                    ui.colored_label(egui::Color32::from_rgb(130, 180, 255), format!("Hay una versión nueva: {} (instalada: {}).", rel.version, update::CURRENT_VERSION));
+                    ui.colored_label(pal().accent, format!("Hay una versión nueva: {} (instalada: {}).", rel.version, update::CURRENT_VERSION));
                     if self.update.installing {
                         ui.spinner();
                         ui.label("Descargando, verificando la firma e instalando…");
@@ -699,45 +674,122 @@ impl eframe::App for App {
                     }
                 });
                 if let Some((false, m)) = &self.update.msg {
-                    ui.colored_label(egui::Color32::LIGHT_RED, m.as_str());
+                    ui.colored_label(pal().red, m.as_str());
                 }
             });
         }
 
-        egui::Panel::bottom("status").show(root, |ui| {
-            ui.horizontal(|ui| {
-                if let Some(b) = &self.busy {
-                    ui.spinner();
-                    ui.label(b.as_str());
-                    let (d, t) = (self.sql_progress.0.load(Ordering::Relaxed), self.sql_progress.1.load(Ordering::Relaxed));
-                    if t > 0 && b.starts_with("Aplicando") || b.starts_with("Revirtiendo") {
-                        ui.add(egui::ProgressBar::new(if t == 0 { 0.0 } else { d as f32 / t as f32 }).desired_width(200.0).text(format!("{d}/{t}")));
+        // La barra de avisos solo aparece cuando hay algo que decir.
+        if self.busy.is_some() || self.scanning || self.toast.is_some() {
+            egui::Panel::bottom("status").show(root, |ui| {
+                ui.horizontal(|ui| {
+                    if let Some(b) = &self.busy {
+                        ui.spinner();
+                        ui.label(b.as_str());
+                        let (d, t) = (self.sql_progress.0.load(Ordering::Relaxed), self.sql_progress.1.load(Ordering::Relaxed));
+                        if t > 0 && b.starts_with("Aplicando") || b.starts_with("Revirtiendo") {
+                            ui.add(egui::ProgressBar::new(if t == 0 { 0.0 } else { d as f32 / t as f32 }).desired_width(200.0).text(format!("{d}/{t}")));
+                        }
+                    } else if self.scanning {
+                        ui.spinner();
+                        ui.label("Escaneando…");
+                    } else if let Some((ok, m)) = self.toast.clone() {
+                        ui.colored_label(if ok { pal().green } else { pal().red }, m);
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if ui.small_button("Cerrar").clicked() {
+                                self.toast = None;
+                            }
+                        });
                     }
-                } else if self.scanning {
-                    ui.spinner();
-                    ui.label("Escaneando…");
-                } else if let Some((ok, m)) = &self.toast {
-                    ui.colored_label(if *ok { egui::Color32::LIGHT_GREEN } else { egui::Color32::LIGHT_RED }, m.as_str());
-                } else {
-                    ui.weak("Listo");
-                }
+                });
             });
-        });
+        }
 
-        egui::CentralPanel::default().show(root, |ui| match self.tab {
-            Tab::Wizard => self.ui_wizard(ui),
-            Tab::Config => self.ui_config(ui),
-            Tab::Scan => self.ui_scan(ui),
-            Tab::Trace => self.ui_trace(ui),
-            Tab::Review => self.ui_review(ui),
-            Tab::Apply => self.ui_apply(ui),
-            Tab::History => self.ui_history(ui),
-            Tab::Anomalies => self.ui_problems(ui),
-            Tab::Home => self.ui_home(ui),
-            Tab::Azure => self.ui_azure(ui),
-            Tab::Agent => self.ui_agent(ui),
+        let frame = egui::Frame::new().fill(pal().bg).inner_margin(egui::Margin::symmetric(28, 20));
+        egui::CentralPanel::default().frame(frame).show(root, |ui| {
+            if matches!(self.tab, Tab::Wizard | Tab::Agent) {
+                ui.horizontal(|ui| {
+                    for (t, label) in [(Tab::Wizard, "Instalación y estado"), (Tab::Agent, "Tablas y servicio")] {
+                        if theme::chip(ui, self.tab == t, label).clicked() {
+                            self.tab = t;
+                        }
+                    }
+                });
+                ui.add_space(6.0);
+            }
+            match self.tab {
+                Tab::Wizard => self.ui_wizard(ui),
+                Tab::Config => self.ui_config(ui),
+                Tab::Scan => self.ui_scan(ui),
+                Tab::Trace => self.ui_trace(ui),
+                Tab::Review => self.ui_review(ui),
+                Tab::Apply => self.ui_apply(ui),
+                Tab::History => self.ui_history(ui),
+                Tab::Anomalies => self.ui_problems(ui),
+                Tab::Home => self.ui_home(ui),
+                Tab::Azure => self.ui_azure(ui),
+                Tab::Agent => self.ui_agent(ui),
+            }
         });
 
         self.ui_login(&ctx);
+    }
+}
+
+impl App {
+    /// Menú lateral: las pantallas de uso diario arriba; lo poco usado en «Avanzado».
+    fn ui_sidebar(&mut self, root: &mut egui::Ui) {
+        let p = pal();
+        let frame = egui::Frame::new().fill(p.side).inner_margin(egui::Margin::symmetric(10, 16));
+        egui::Panel::left("menu").resizable(false).exact_size(208.0).frame(frame).show(root, |ui| {
+            // Solo para el número de Problemas: basta releer de vez en cuando.
+            self.refresh_overview(ui, std::time::Duration::from_secs(30));
+            let problems = self.overview_cache.as_ref().map_or(0, |(_, o)| o.duplicated_boxes + o.misnamed);
+            ui.spacing_mut().item_spacing.y = 3.0;
+            ui.horizontal(|ui| {
+                ui.add_space(8.0);
+                ui.label(theme::bold("DESD Extractor", 15.0));
+            });
+            ui.add_space(12.0);
+            for (label, tab, badge) in [
+                ("Inicio", Tab::Home, 0),
+                ("Subir a Azure", Tab::Azure, 0),
+                ("Problemas", Tab::Anomalies, problems),
+                ("Agente", Tab::Wizard, 0),
+                ("Ajustes", Tab::Config, 0),
+            ] {
+                let selected = self.tab == tab || (tab == Tab::Wizard && self.tab == Tab::Agent);
+                if theme::nav_item(ui, label, selected, badge).clicked() {
+                    if tab == Tab::Anomalies {
+                        self.anoms_dirty = true;
+                    }
+                    self.tab = tab;
+                }
+            }
+            ui.with_layout(egui::Layout::bottom_up(egui::Align::Min), |ui| {
+                ui.weak(format!("Versión {}", update::CURRENT_VERSION));
+                ui.add_space(6.0);
+                let mut dark = theme::is_dark();
+                if theme::segmented(ui, &mut dark, &[(false, "☀ Claro"), (true, "🌙 Oscuro")]) {
+                    theme::choose(ui.ctx(), dark);
+                }
+                ui.add_space(8.0);
+                let advanced = [
+                    (Tab::Scan, "Escaneo"),
+                    (Tab::Trace, "Traza"),
+                    (Tab::Review, "Revisión de result_status (ANTES → DESPUÉS)"),
+                    (Tab::Apply, "Aplicar"),
+                    (Tab::History, "Historial"),
+                ];
+                let current = advanced.iter().find(|a| a.0 == self.tab).map_or("Avanzado", |a| if a.0 == Tab::Review { "Revisión" } else { a.1 });
+                ui.menu_button(format!("{current}  ›"), |ui| {
+                    for (t, label) in advanced {
+                        if ui.selectable_value(&mut self.tab, t, label).clicked() {
+                            ui.close();
+                        }
+                    }
+                });
+            });
+        });
     }
 }

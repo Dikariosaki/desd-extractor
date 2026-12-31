@@ -9,8 +9,9 @@ use desd_core::upload_store::BlobStatus;
 use eframe::egui::{self, RichText};
 
 use crate::app::{load_agent_view, AgentView, App, JobMsg, ProblemView, Tab};
-use crate::tabs::{n, AMBER, BLUE, GRAY, GREEN, RED};
-use crate::widgets::{card, toggle};
+use crate::tabs::{gb, n};
+use crate::theme::{self, pal, Tone};
+use crate::widgets::toggle;
 
 /// Foto de lo que el agente ha dejado escrito (se relee cada pocos segundos).
 #[derive(Clone, Default)]
@@ -60,10 +61,16 @@ fn load_overview() -> Overview {
 
 impl App {
     pub fn overview(&mut self, ui: &egui::Ui) -> Overview {
+        self.refresh_overview(ui, Duration::from_secs(5));
+        self.overview_cache.as_ref().map(|(_, o)| o.clone()).unwrap_or_default()
+    }
+
+    /// Relee la foto si tiene más de `max_age`, sin copiarla.
+    pub fn refresh_overview(&mut self, ui: &egui::Ui, max_age: Duration) {
         match &self.overview_cache {
             // La primera vez se lee aquí; después en segundo plano (consultar el agente tarda).
             None => self.overview_cache = Some((Instant::now(), load_overview())),
-            Some((t, _)) if t.elapsed() > Duration::from_secs(5) && !self.overview_loading => {
+            Some((t, _)) if t.elapsed() > max_age && !self.overview_loading => {
                 self.overview_loading = true;
                 let (tx, ctx) = (self.tx.clone(), ui.ctx().clone());
                 std::thread::spawn(move || {
@@ -73,12 +80,13 @@ impl App {
             }
             Some(_) => {}
         }
-        ui.ctx().request_repaint_after(Duration::from_secs(5));
-        self.overview_cache.as_ref().map(|(_, o)| o.clone()).unwrap_or_default()
+        ui.ctx().request_repaint_after(max_age);
     }
 
     pub fn show_problems(&mut self, view: ProblemView) {
         self.problem_view = view;
+        // Una búsqueda anterior escondería lo que se viene a ver.
+        self.problem_text.clear();
         self.anom_agent = agent_sqlite_path().exists();
         self.anoms_dirty = true;
         self.tab = Tab::Anomalies;
@@ -86,84 +94,185 @@ impl App {
 
     pub fn ui_home(&mut self, ui: &mut egui::Ui) {
         let o = self.overview(ui);
-        egui::ScrollArea::vertical().show(ui, |ui| {
-            ui.heading("Inicio");
-            ui.add_space(4.0);
-            let status = o.agent.status.as_ref();
-            let text = |k: &str| status.and_then(|s| s.get(k)).and_then(|v| v.as_str()).unwrap_or("—").to_string();
-            let num = |k: &str| status.and_then(|s| s.get(k)).and_then(|v| v.as_i64()).unwrap_or(0);
+        let p = pal();
+        let status = o.agent.status.as_ref();
+        let text = |k: &str| status.and_then(|s| s.get(k)).and_then(|v| v.as_str()).unwrap_or("—").to_string();
+        let num = |k: &str| status.and_then(|s| s.get(k)).and_then(|v| v.as_i64()).unwrap_or(0);
+        let ok = status.and_then(|s| s.get("last_ok")).and_then(|v| v.as_bool());
+        let enabled = o.azure.as_ref().is_some_and(|a| a.enabled);
+        let done = o.count(BlobStatus::Subido) + o.count(BlobStatus::YaEstaba);
+        let waiting = o.count(BlobStatus::Pendiente) + o.count(BlobStatus::Error);
 
-            ui.strong("Agente");
-            let ok = status.and_then(|s| s.get("last_ok")).and_then(|v| v.as_bool());
-            let (color, headline) = match (status, ok) {
-                (None, _) => (GRAY, "Sin instalar o sin informe todavía".to_string()),
-                (_, Some(false)) => (RED, format!("El último ciclo falló: {}", text("last_error"))),
-                _ => (GREEN, format!("{} · versión {} · último ciclo {}", text("state"), text("version"), text("last_end"))),
-            };
-            ui.horizontal_wrapped(|ui| {
-                ui.colored_label(color, headline);
-                if status.is_none() && ui.button("Instalar el agente").clicked() {
-                    self.tab = Tab::Wizard;
-                }
-            });
-            ui.horizontal_wrapped(|ui| {
-                card(ui, "Cajas", &n(num("boxes")), BLUE, "vigentes en el NAS", false);
-                card(ui, "PDFs", &n(num("files")), BLUE, &format!("{} páginas", n(num("pages"))), false);
-            });
+        // «Al día» solo si de verdad no hay nada que lo impida.
+        let (headline, tone, pill) = if o.azure.is_none() {
+            ("Subida a Azure", Tone::Gray, "Sin configurar")
+        } else if !enabled {
+            ("La subida a Azure está apagada", Tone::Gray, "Apagada")
+        } else if !o.azure_error.is_empty() {
+            ("La subida a Azure tiene un error", Tone::Red, "Con error")
+        } else if o.azure.as_ref().is_some_and(|a| a.selection.is_empty()) {
+            ("Encendida, pero no hay cajas marcadas", Tone::Amber, "Sin cajas")
+        } else if waiting > 0 {
+            ("Subiendo a Azure", Tone::Blue, "Subiendo")
+        } else if done == 0 {
+            ("Encendida, todavía no hay nada en cola", Tone::Gray, "En espera")
+        } else {
+            ("Al día en Azure", Tone::Green, "Al día")
+        };
 
-            ui.add_space(12.0);
-            ui.separator();
+        egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
+            ui.spacing_mut().item_spacing.y = 12.0;
             ui.horizontal(|ui| {
-                ui.strong("Subida a Azure");
-                match &o.azure {
-                    Some(a) => {
-                        if toggle(ui, a.enabled).clicked() {
-                            self.azure_toggle(!a.enabled);
-                        }
-                        ui.label(if a.enabled { RichText::new("Encendida").color(GREEN) } else { RichText::new("Apagada").color(GRAY) });
+                let subtitle = match (status, ok) {
+                    (None, _) => "El agente aún no está instalado o no ha informado.".to_string(),
+                    (_, Some(false)) => format!("El último ciclo del agente falló: {}", text("last_error")),
+                    _ => format!("Agente {} · versión {} · última revisión {}", text("state"), text("version"), text("last_end")),
+                };
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Min), |ui| {
+                    if let Some(a) = &o.azure {
+                        theme::card_frame().inner_margin(egui::Margin::symmetric(14, 6)).show(ui, |ui| {
+                            if toggle(ui, a.enabled).clicked() {
+                                self.azure_toggle(!a.enabled);
+                            }
+                            ui.label(theme::bold(if a.enabled { "Subida a Azure encendida" } else { "Subida a Azure apagada" }, 14.0));
+                        });
                     }
-                    None => {
-                        ui.weak("instala primero el agente");
-                    }
-                }
-                if ui.button("Configurar").clicked() {
-                    self.tab = Tab::Azure;
-                }
+                    ui.with_layout(egui::Layout::left_to_right(egui::Align::Min), |ui| theme::title(ui, "Inicio", &subtitle));
+                });
             });
-            if !o.azure_error.is_empty() {
-                ui.colored_label(RED, &o.azure_error);
-            }
-            ui.horizontal_wrapped(|ui| {
-                let done = o.count(BlobStatus::Subido) + o.count(BlobStatus::YaEstaba);
-                let mut go = card(ui, "En Azure", &n(done as i64), GREEN, "subidos o ya estaban", true).then(String::new);
-                if card(ui, "Pendientes", &n(o.count(BlobStatus::Pendiente) as i64), BLUE, "en cola", true) {
-                    go = Some(BlobStatus::Pendiente.label().to_string());
+
+            theme::card(ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.label(theme::bold(headline, 15.0));
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui.button("Abrir").clicked() {
+                            self.tab = Tab::Azure;
+                        }
+                        if waiting > 0 {
+                            ui.weak(format!("faltan {} PDF · {}", n(waiting as i64), gb(o.bytes(BlobStatus::Pendiente) + o.bytes(BlobStatus::Error))));
+                        }
+                    });
+                });
+                if done + waiting > 0 {
+                    let share = done as f32 / (done + waiting) as f32;
+                    theme::progress(ui, share);
+                    ui.weak(format!("{} de {} PDF ya están en la nube ({:.0} %)", n(done as i64), n((done + waiting) as i64), share * 100.0));
+                } else {
+                    ui.weak("Todavía no hay PDF en cola.");
                 }
-                if card(ui, "Retenidos", &n(o.count(BlobStatus::Retenido) as i64), AMBER, "no se suben, con motivo", true) {
-                    go = Some(BlobStatus::Retenido.label().to_string());
-                }
-                let bad = o.count(BlobStatus::Error) + o.count(BlobStatus::Diferente) + o.count(BlobStatus::CambioDespues);
-                if card(ui, "Para revisar", &n(bad as i64), if bad > 0 { RED } else { GRAY }, "errores y diferencias", true) {
-                    go = Some(String::new());
-                }
-                if let Some(filter) = go {
-                    self.azure_filter(filter);
-                    self.tab = Tab::Azure;
+                if !o.azure_error.is_empty() {
+                    ui.colored_label(p.red, &o.azure_error);
                 }
             });
 
-            ui.add_space(12.0);
-            ui.separator();
-            ui.strong("Problemas en las carpetas");
-            ui.horizontal_wrapped(|ui| {
-                let c = |v: usize| if v > 0 { AMBER } else { GRAY };
-                if card(ui, "Cajas duplicadas", &n(o.duplicated_boxes as i64), c(o.duplicated_boxes), "en más de una ruta", true) {
-                    self.show_problems(ProblemView::Duplicates);
+            let destination = o.azure.as_ref().map_or("sin configurar".to_string(), |a| format!("{} / {}", a.container, a.prefix));
+            let read = match ok {
+                Some(true) => (Tone::Green, "Leído sin errores"),
+                Some(false) => (Tone::Red, "El último ciclo falló"),
+                None => (Tone::Gray, "Sin informe"),
+            };
+            let db = match ok {
+                Some(true) => ("Al día", Tone::Green, "Sin errores"),
+                Some(false) => ("Con error", Tone::Red, "Revisar el agente"),
+                None => ("—", Tone::Gray, "Sin informe"),
+            };
+            let gap = 34.0;
+            let width = ((ui.available_width() - 2.0 * gap) / 3.0 - 34.0).max(160.0);
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 0.0;
+                flow(ui, width, "1 · Carpetas del NAS", &format!("{} PDF", n(num("files"))), &format!("{} cajas · {} páginas", n(num("boxes")), n(num("pages"))), read);
+                arrow(ui, gap);
+                flow(ui, width, "2 · Base de datos", db.0, &format!("último ciclo {}", text("last_end")), (db.1, db.2));
+                arrow(ui, gap);
+                flow(ui, width, "3 · Azure", &format!("{} PDF", n(done as i64)), &destination, (tone, pill));
+            });
+
+            theme::card(ui, |ui| {
+                ui.label(theme::bold("Necesita tu atención", 15.0));
+                let mut any = false;
+                if status.is_none() {
+                    any = true;
+                    if todo(ui, p.amber, "El agente no está instalado", "Sin él no se revisa el NAS ni se sube nada.", "Instalar") {
+                        self.tab = Tab::Wizard;
+                    }
                 }
-                if card(ui, "Carpetas mal nombradas", &n(o.misnamed as i64), c(o.misnamed), "cajas o PGNDDHH", true) {
-                    self.show_problems(ProblemView::Misnamed);
+                let errors = o.count(BlobStatus::Error);
+                if errors > 0 {
+                    any = true;
+                    if todo(ui, p.red, &format!("{} PDF fallaron al subir", n(errors as i64)), "Se reintentan solos; revisa el motivo si se repite.", "Ver errores") {
+                        self.azure_filter(BlobStatus::Error.label().to_string());
+                        self.tab = Tab::Azure;
+                    }
+                }
+                let different = o.count(BlobStatus::Diferente) + o.count(BlobStatus::CambioDespues);
+                if different > 0 {
+                    any = true;
+                    if todo(ui, p.red, &format!("{} PDF no coinciden con lo que hay en Azure", n(different as i64)), "No se reemplazan: hay que revisarlos a mano.", "Revisar") {
+                        self.azure_filter(String::new());
+                        self.tab = Tab::Azure;
+                    }
+                }
+                let held = o.count(BlobStatus::Retenido);
+                if held > 0 {
+                    any = true;
+                    if todo(ui, p.amber, &format!("{} PDF retenidos", n(held as i64)), "No se suben hasta corregir algo: duplicados, ilegibles o sin caja PYS.", "Ver motivos") {
+                        self.azure_filter(BlobStatus::Retenido.label().to_string());
+                        self.tab = Tab::Azure;
+                    }
+                }
+                if o.duplicated_boxes > 0 {
+                    any = true;
+                    if todo(ui, p.amber, &format!("{} cajas están en más de una carpeta", n(o.duplicated_boxes as i64)), "Compara las copias antes de decidir.", "Comparar") {
+                        self.show_problems(ProblemView::Duplicates);
+                    }
+                }
+                if o.misnamed > 0 {
+                    any = true;
+                    if todo(ui, p.amber, &format!("{} carpetas mal nombradas", n(o.misnamed as i64)), "Sus PDF no se cuentan ni se suben.", "Ver nombres") {
+                        self.show_problems(ProblemView::Misnamed);
+                    }
+                }
+                if !any {
+                    ui.weak("Nada pendiente.");
                 }
             });
         });
     }
+}
+
+/// Una de las tres paradas del recorrido NAS → base de datos → Azure.
+fn flow(ui: &mut egui::Ui, width: f32, title: &str, value: &str, detail: &str, state: (Tone, &str)) {
+    theme::card_frame().show(ui, |ui| {
+        ui.set_width(width);
+        ui.vertical(|ui| {
+            ui.spacing_mut().item_spacing.y = 4.0;
+            ui.weak(title);
+            ui.label(theme::bold(value, 26.0));
+            ui.add(egui::Label::new(RichText::new(detail).size(12.5).color(pal().muted)).truncate());
+            theme::pill(ui, state.0, state.1);
+        });
+    });
+}
+
+fn arrow(ui: &mut egui::Ui, width: f32) {
+    let (rect, _) = ui.allocate_exact_size(egui::vec2(width, 100.0), egui::Sense::hover());
+    ui.painter().text(rect.center(), egui::Align2::CENTER_CENTER, "→", egui::FontId::proportional(22.0), pal().muted);
+}
+
+/// Renglón de algo pendiente con su botón. Devuelve `true` si se pulsó.
+fn todo(ui: &mut egui::Ui, color: egui::Color32, title: &str, detail: &str, button: &str) -> bool {
+    ui.separator();
+    let mut clicked = false;
+    ui.horizontal(|ui| {
+        let (dot, _) = ui.allocate_exact_size(egui::vec2(10.0, 10.0), egui::Sense::hover());
+        ui.painter().circle_filled(dot.center(), 5.0, color);
+        ui.add_space(4.0);
+        ui.vertical(|ui| {
+            ui.spacing_mut().item_spacing.y = 1.0;
+            ui.label(theme::bold(title, 14.0));
+            ui.label(RichText::new(detail).size(12.5).color(pal().muted));
+        });
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| clicked = ui.button(button).clicked());
+    });
+    clicked
 }

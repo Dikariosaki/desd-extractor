@@ -3,13 +3,11 @@
 use desd_core::config::Config;
 use desd_core::sqlserver::{Credentials, SqlClient};
 use desd_core::{cred, setup};
-use eframe::egui::{self, Color32, RichText};
+use eframe::egui::{self, RichText};
 
 use crate::app::{load_agent_view, App, JobMsg};
+use crate::theme::pal;
 
-const GREEN: Color32 = Color32::from_rgb(120, 220, 140);
-const AMBER: Color32 = Color32::from_rgb(240, 190, 90);
-const RED: Color32 = Color32::from_rgb(240, 120, 120);
 
 const STEPS: [&str; 5] = ["1. Carpetas del NAS", "2. Base de datos", "3. Opciones", "4. Instalar", "5. Estado"];
 
@@ -68,7 +66,7 @@ fn test_roots(cfg: &Config) -> Result<String, String> {
 
 fn result_line(ui: &mut egui::Ui, r: &Option<(bool, String)>) {
     if let Some((ok, m)) = r {
-        ui.colored_label(if *ok { GREEN } else { RED }, m.as_str());
+        ui.colored_label(if *ok { pal().green } else { pal().red }, m.as_str());
     }
 }
 
@@ -261,9 +259,9 @@ impl App {
         let has = setup::has_nas_credential(&self.cfg.network_host);
         ui.strong("Usuario y clave del NAS");
         if has {
-            ui.colored_label(GREEN, "Windows ya tiene una clave guardada para este servidor.");
+            ui.colored_label(pal().green, "Windows ya tiene una clave guardada para este servidor.");
         } else {
-            ui.colored_label(AMBER, "No hay clave guardada: si las carpetas piden usuario, escríbela aquí para que funcione también tras reiniciar.");
+            ui.colored_label(pal().amber, "No hay clave guardada: si las carpetas piden usuario, escríbela aquí para que funcione también tras reiniciar.");
         }
         egui::Grid::new("wiz_nas_cred").num_columns(2).spacing([14.0, 8.0]).show(ui, |ui| {
             ui.label("Usuario");
@@ -330,10 +328,10 @@ impl App {
         ui.label(format!("• Base de datos: {} en {}", self.cfg.sql.database, self.cfg.sql.host));
         ui.label(format!("• Agente al iniciar sesión, cada {} min", self.cfg.agent.interval_minutes));
         if !nas {
-            ui.colored_label(AMBER, "Falta probar las carpetas del NAS (paso 1).");
+            ui.colored_label(pal().amber, "Falta probar las carpetas del NAS (paso 1).");
         }
         if !sql {
-            ui.colored_label(AMBER, "Falta probar la base de datos (paso 2).");
+            ui.colored_label(pal().amber, "Falta probar la base de datos (paso 2).");
         }
         ui.add_space(10.0);
         ui.horizontal(|ui| {
@@ -346,13 +344,13 @@ impl App {
             }
         });
         for (ok, m) in &self.wiz.log {
-            ui.colored_label(if *ok { GREEN } else { RED }, m.as_str());
+            ui.colored_label(if *ok { pal().green } else { pal().red }, m.as_str());
         }
     }
 
     fn wiz_status(&mut self, ui: &mut egui::Ui) {
         for (ok, m) in &self.wiz.log {
-            ui.colored_label(if *ok { GREEN } else { AMBER }, m.as_str());
+            ui.colored_label(if *ok { pal().green } else { pal().amber }, m.as_str());
         }
         if !self.wiz.installed {
             ui.label("El agente todavía no está instalado.");
@@ -374,9 +372,9 @@ impl App {
         let text = |k: &str| s.get(k).and_then(|v| v.as_str()).unwrap_or("—").to_string();
         let num = |k: &str| s.get(k).and_then(|v| v.as_u64()).unwrap_or(0).to_string();
         match s.get("last_ok").and_then(|v| v.as_bool()) {
-            Some(true) => ui.colored_label(GREEN, "El último ciclo terminó bien."),
-            Some(false) => ui.colored_label(RED, format!("El último ciclo falló: {}", text("last_error"))),
-            None => ui.colored_label(AMBER, "Primer ciclo en curso…"),
+            Some(true) => ui.colored_label(pal().green, "El último ciclo terminó bien."),
+            Some(false) => ui.colored_label(pal().red, format!("El último ciclo falló: {}", text("last_error"))),
+            None => ui.colored_label(pal().amber, "Primer ciclo en curso…"),
         };
         egui::Grid::new("wiz_status").num_columns(2).spacing([14.0, 6.0]).show(ui, |ui| {
             for (label, value) in [
