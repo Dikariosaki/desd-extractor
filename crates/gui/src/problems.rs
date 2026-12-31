@@ -85,7 +85,12 @@ impl App {
     }
 
     fn ui_duplicates(&mut self, ui: &mut egui::Ui) {
-        ui.weak("La misma caja en más de una carpeta. A Azure solo sube la copia con el PDF más reciente (marcada «se sube»); si hay empate entre copias distintas, ninguna.");
+        let dup = self.overview(ui).azure.is_some_and(|a| a.upload_duplicates);
+        ui.weak(if dup {
+            "La misma caja en más de una carpeta. A Azure sube la copia con más PDF (marcada «se sube»), si su caja PYS está marcada; si empatan en PDF y fecha con contenidos distintos, ninguna."
+        } else {
+            "La misma caja en más de una carpeta. No se suben a Azure: «Subir cajas duplicadas» está apagado (pestaña Azure). «elegida» es la copia que subiría al encenderlo."
+        });
         let mut export = false;
         let mut f = String::new();
         ui.horizontal(|ui| {
@@ -138,7 +143,7 @@ impl App {
                     });
                     row.col(|ui| {
                         if c.chosen {
-                            ui.colored_label(GREEN, "se sube");
+                            ui.colored_label(if dup { GREEN } else { GRAY }, if dup { "se sube" } else { "elegida" });
                         } else if tied.contains(c.box_key.as_str()) {
                             ui.colored_label(AMBER, "empate");
                         } else {

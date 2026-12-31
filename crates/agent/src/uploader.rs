@@ -9,7 +9,7 @@ use std::time::Duration;
 
 use anyhow::Result;
 use desd_core::azure::{parse_connection_string, AzureBlobs};
-use desd_core::config::Config;
+use desd_core::config::{AzureConfig, Config};
 use desd_core::cred;
 use desd_core::sqlserver::SqlClient;
 use desd_core::store::Store;
@@ -22,8 +22,8 @@ const AFTER_ERROR: Duration = Duration::from_secs(10 * 60);
 /// Cada cuánto se mira si se encendió el interruptor.
 const WHILE_OFF: Duration = Duration::from_secs(10);
 
-fn enabled(cfg_path: &Path) -> bool {
-    Config::load(cfg_path).is_ok_and(|c| c.azure.enabled)
+fn current(cfg_path: &Path) -> Option<AzureConfig> {
+    Config::load(cfg_path).ok().map(|c| c.azure)
 }
 
 fn now() -> i64 {
@@ -39,7 +39,7 @@ fn pass(cfg_path: &Path, cfg: &Config, store: &mut Store, stop: &AtomicBool) -> 
     let blobs = AzureBlobs::new(&conn, &cfg.azure.container)?;
     let creds = cred::load(&cfg.sql.user)?;
     let connect = || -> Result<Box<dyn UploadDb>> { Ok(Box::new(SqlClient::connect(&cfg.sql, &creds)?)) };
-    // Se detiene también si desde la aplicación cambian empresa, carpeta o contenedor.
+    // Se detiene también si desde la aplicación cambian empresa, carpeta, contenedor o las cajas elegidas.
     let keep_going = || !stop.load(Ordering::Relaxed) && Config::load(cfg_path).is_ok_and(|c| c.azure == cfg.azure);
     let now = now();
     // La foto de NAS_FILE nunca se toma a medio sincronizar: ahí la copia más nueva de una caja puede faltar.
@@ -53,10 +53,10 @@ fn pass(cfg_path: &Path, cfg: &Config, store: &mut Store, stop: &AtomicBool) -> 
     upload_planned(store, planned, &connect, &blobs, &cfg.azure, now, &keep_going)
 }
 
-/// Duerme `d`, pero despierta si hay que parar o si el interruptor cambia.
-fn nap(d: Duration, cfg_path: &Path, stop: &AtomicBool, was_on: bool) {
+/// Duerme `d`, pero despierta si hay que parar o si cambian el interruptor, el destino o las cajas elegidas.
+fn nap(d: Duration, cfg_path: &Path, stop: &AtomicBool, was: &AzureConfig) {
     let mut left = d;
-    while left > Duration::ZERO && !stop.load(Ordering::Relaxed) && enabled(cfg_path) == was_on {
+    while left > Duration::ZERO && !stop.load(Ordering::Relaxed) && current(cfg_path).as_ref() == Some(was) {
         let step = left.min(Duration::from_secs(2));
         std::thread::sleep(step);
         left -= step;
@@ -74,13 +74,13 @@ fn run(cfg_path: &Path, stop: &AtomicBool) {
             Ok(s) => s,
             Err(e) => {
                 log("ERROR", format!("Azure: {e:#}"));
-                nap(AFTER_ERROR, cfg_path, stop, cfg.azure.enabled);
+                nap(AFTER_ERROR, cfg_path, stop, &cfg.azure);
                 continue;
             }
         };
         if !cfg.azure.enabled {
             let _ = store.set_meta("azure_state", "apagado");
-            nap(WHILE_OFF, cfg_path, stop, false);
+            nap(WHILE_OFF, cfg_path, stop, &cfg.azure);
             continue;
         }
         let _ = store.set_meta("azure_state", "subiendo");
@@ -105,7 +105,7 @@ fn run(cfg_path: &Path, stop: &AtomicBool) {
         let _ = store.set_meta("azure_state", state);
         let _ = store.set_meta("azure_error", &error);
         last_error = error;
-        nap(wait, cfg_path, stop, true);
+        nap(wait, cfg_path, stop, &cfg.azure);
     }
 }
 

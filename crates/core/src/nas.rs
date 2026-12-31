@@ -992,16 +992,13 @@ mod tests {
         assert_eq!(blobs.create(&other, b"original".to_vec()).unwrap(), Created::Yes);
         assert_eq!(blobs.create(&other, b"otro contenido".to_vec()).unwrap(), Created::Exists(Some(8)));
 
-        let azure = AzureConfig { enabled: true, empresa_id: Some(1), prefix: prefix.clone(), ..Default::default() };
+        let selection = crate::config::Selection { new_boxes: true, ..Default::default() };
+        let azure = AzureConfig { enabled: true, empresa_id: Some(1), prefix: prefix.clone(), upload_duplicates: true, selection, ..Default::default() };
         let connect = || -> anyhow::Result<Box<dyn UploadDb>> { Ok(Box::new(SqlClient::connect(&sql, &creds)?)) };
         let later = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs() as i64 + 3600;
         let mut store = Store::open(std::path::Path::new(&cfg.sqlite_path)).unwrap();
         let r = run_pass(&mut store, &connect, &blobs, &azure, later, &|| true).unwrap();
         assert_eq!((r.uploaded, r.existed, r.failed, r.fatal.clone()), (2, 1, 0, None), "{r:?} {:?}", store.blob_states().unwrap());
-        // Piloto: el simulacro se limita a la caja pedida.
-        let pilot = AzureConfig { only_box: "caja x9999".into(), ..azure.clone() };
-        let only = crate::upload::preview(&mut SqlClient::connect(&sql, &creds).unwrap(), &pilot, later).unwrap();
-        assert_eq!(only.len(), 1);
         let mut listed: Vec<(String, u64)> = blobs.list(&format!("{prefix}/000123")).unwrap().into_iter().collect();
         listed.sort();
         let size = pdf_bytes(1).len() as u64;

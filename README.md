@@ -32,10 +32,10 @@ El agente puede subir a un contenedor de Azure los PDF cuya caja esté en la tab
 
 1. Pestaña **Agente** → *Crear tablas NAS* (añade las columnas `BLOB_*`). El usuario SQL del agente necesita `SELECT` en `planimetria` y `empresa`.
 2. Pestaña **Azure**: pega la cadena de conexión (queda en el Administrador de credenciales de Windows; mejor un SAS con permisos leer, crear y listar), pulsa *Guardar y probar conexión* y elige la empresa.
-3. Para un piloto, escribe una caja en *Solo una caja*.
+3. En *Qué subir*, marca las cajas PYS (una a una, con Shift o por rango desde–hasta) y pulsa *Aplicar selección*. Solo sube lo marcado; las cajas nuevas solo si activas esa casilla.
 4. Enciende el interruptor: primero se muestra un simulacro de lo que se subiría y lo que se retiene.
 
-Nunca se sobrescribe un blob existente. De una caja duplicada solo sube la copia con el PDF más reciente. Se retienen los PDF ilegibles o incompletos, en subcarpetas, modificados hace poco o sin número PYS válido.
+Nunca se sobrescribe un blob existente. Las cajas duplicadas solo suben si activas *Subir cajas duplicadas*, y entonces la copia con más PDF. Se retienen los PDF ilegibles o incompletos, en subcarpetas, modificados hace poco o sin número PYS válido.
 
 ## Compilar
 

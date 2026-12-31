@@ -35,6 +35,8 @@ pub struct PlanOptions {
     pub now: i64,
     pub settle_seconds: u64,
     pub max_file_bytes: u64,
+    /// Subir las cajas duplicadas (la copia con más PDFs). Si no, se retienen.
+    pub upload_duplicates: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -42,6 +44,7 @@ pub enum Hold {
     SinPlanimetria,
     PysInvalido,
     DuplicadaNoElegida,
+    DuplicadaApagada,
     DuplicadaEmpate,
     Subcarpeta,
     Ilegible,
@@ -57,8 +60,9 @@ impl Hold {
         match self {
             Hold::SinPlanimetria => "La caja no está en planimetría",
             Hold::PysInvalido => "La caja PYS de planimetría está vacía o no es un número",
-            Hold::DuplicadaNoElegida => "Caja duplicada: se sube la copia más reciente",
-            Hold::DuplicadaEmpate => "Caja duplicada sin una copia más reciente: resuélvela",
+            Hold::DuplicadaNoElegida => "Caja duplicada: se sube la copia con más PDF",
+            Hold::DuplicadaApagada => "Caja duplicada: la subida de duplicadas está apagada",
+            Hold::DuplicadaEmpate => "Caja duplicada: las copias empatan, resuélvela",
             Hold::Subcarpeta => "Está en una subcarpeta de la caja",
             Hold::Ilegible => "PDF ilegible o sin páginas",
             Hold::Reciente => "Modificado hace poco: esperando",
@@ -81,6 +85,8 @@ pub enum Decision {
 pub struct Planned {
     pub file: NasFile,
     pub decision: Decision,
+    /// Caja PYS a 6 dígitos, si planimetría la da sin ambigüedad.
+    pub pys: Option<String>,
 }
 
 /// Número de caja PYS a 6 dígitos (`3` y `000003` son la misma). `None` si no es un número.
@@ -107,11 +113,13 @@ fn blob_path(prefix: &str, pys: &str, name: &str) -> Option<String> {
 /// Una copia de una caja duplicada: su carpeta y sus PDFs `(ruta relativa sin .pdf, tamaño, mtime)`.
 pub type Copy<'a> = (&'a str, Vec<(String, u64, i64)>);
 
-/// Entre varias carpetas de una misma caja, la del PDF más reciente. `None` = empate entre copias distintas.
-pub fn newest_copy<'a>(copies: &[Copy<'a>]) -> Option<&'a str> {
+/// Entre varias carpetas de una misma caja, la que tiene más PDFs; a igualdad, la del PDF más reciente.
+/// `None` = empate entre copias distintas.
+pub fn winning_copy<'a>(copies: &[Copy<'a>]) -> Option<&'a str> {
     let newest = |v: &[(String, u64, i64)]| v.iter().map(|f| f.2).max().unwrap_or(i64::MIN);
-    let top = copies.iter().map(|c| newest(&c.1)).max()?;
-    let mut tied: Vec<&Copy> = copies.iter().filter(|c| newest(&c.1) == top).collect();
+    let rank = |v: &[(String, u64, i64)]| (v.len(), newest(v));
+    let top = copies.iter().map(|c| rank(&c.1)).max()?;
+    let mut tied: Vec<&Copy> = copies.iter().filter(|c| rank(&c.1) == top).collect();
     tied.sort_by_key(|c| c.0);
     let contents = |v: &[(String, u64, i64)]| {
         let mut c: Vec<(String, u64)> = v.iter().map(|f| (f.0.to_lowercase(), f.1)).collect();
@@ -139,7 +147,7 @@ pub fn plan(files: &[NasFile], planimetria: &[Planimetria], opts: &PlanOptions) 
         .iter()
         .map(|(k, copies)| {
             let c: Vec<Copy> = copies.iter().map(|(path, v)| (*path, v.iter().map(|f| (f.rel_path.clone(), f.size, f.mtime)).collect())).collect();
-            (k, newest_copy(&c))
+            (k, winning_copy(&c))
         })
         .collect();
 
@@ -148,6 +156,9 @@ pub fn plan(files: &[NasFile], planimetria: &[Planimetria], opts: &PlanOptions) 
         let Some(slot) = pys.get(&key) else { return Decision::Hold(Hold::SinPlanimetria) };
         let Some(raw) = slot else { return Decision::Hold(Hold::PlanimetriaAmbigua) };
         let Some(folder) = pys_folder(raw) else { return Decision::Hold(Hold::PysInvalido) };
+        if boxes[&key].len() > 1 && !opts.upload_duplicates {
+            return Decision::Hold(Hold::DuplicadaApagada);
+        }
         match winners.get(&key).copied().flatten() {
             None => return Decision::Hold(Hold::DuplicadaEmpate),
             Some(w) if w != f.box_path => return Decision::Hold(Hold::DuplicadaNoElegida),
@@ -170,7 +181,8 @@ pub fn plan(files: &[NasFile], planimetria: &[Planimetria], opts: &PlanOptions) 
             None => Decision::Hold(Hold::NombreInvalido),
         }
     };
-    let mut out: Vec<Planned> = files.iter().map(|f| Planned { decision: decide(f), file: f.clone() }).collect();
+    let number = |f: &NasFile| pys.get(&normalize_box(&f.box_key)).copied().flatten().and_then(pys_folder);
+    let mut out: Vec<Planned> = files.iter().map(|f| Planned { decision: decide(f), pys: number(f), file: f.clone() }).collect();
 
     // Azure distingue mayúsculas y Windows no: dos rutas que solo difieren en eso también se retienen.
     let mut count: HashMap<String, usize> = HashMap::new();
@@ -214,7 +226,7 @@ mod tests {
     }
 
     fn opts() -> PlanOptions {
-        PlanOptions { prefix: "Empresa".into(), now: NOW, settle_seconds: 1800, max_file_bytes: 1000 }
+        PlanOptions { prefix: "Empresa".into(), now: NOW, settle_seconds: 1800, max_file_bytes: 1000, upload_duplicates: true }
     }
 
     fn decisions(files: &[NasFile], inv: &[Planimetria]) -> Vec<Decision> {
@@ -254,12 +266,16 @@ mod tests {
     }
 
     #[test]
-    fn de_una_caja_duplicada_sube_la_copia_mas_reciente() {
-        let f = [file(1, r"\\s\ana\A1234", "a.pdf", 10, 100), file(2, r"\\s\beto\A1234", "a.pdf", 11, 200), file(3, r"\\s\beto\A1234", "b.pdf", 11, 50)];
+    fn de_una_caja_duplicada_sube_la_copia_con_mas_pdf() {
+        // La de ana es más reciente, pero la de beto tiene más PDFs.
+        let f = [file(1, r"\\s\ana\A1234", "a.pdf", 10, 500), file(2, r"\\s\beto\A1234", "a.pdf", 11, 200), file(3, r"\\s\beto\A1234", "b.pdf", 11, 50)];
+        let inv = [pl("A1234", "123")];
         assert_eq!(
-            decisions(&f, &[pl("A1234", "123")]),
+            decisions(&f, &inv),
             vec![Decision::Hold(Hold::DuplicadaNoElegida), up("Empresa/000123/a.pdf"), up("Empresa/000123/b.pdf")]
         );
+        let off = PlanOptions { upload_duplicates: false, ..opts() };
+        assert!(plan(&f, &inv, &off).iter().all(|p| p.decision == Decision::Hold(Hold::DuplicadaApagada)));
     }
 
     #[test]

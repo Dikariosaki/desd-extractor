@@ -202,7 +202,7 @@ pub struct DuplicateCopy {
 }
 
 impl Store {
-    /// Todas las rutas de cada caja duplicada vigente, ordenadas por caja y de la más reciente a la más antigua.
+    /// Todas las rutas de cada caja duplicada vigente, ordenadas por caja y de la que tiene más PDFs a la que menos.
     pub fn duplicate_copies(&self) -> Result<Vec<DuplicateCopy>> {
         let mut st = self.conn.prepare(
             "SELECT a.path, IFNULL(l.box_key, ''), a.user_folder, a.share, f.path, f.size, f.mtime
@@ -240,13 +240,13 @@ impl Store {
             by_box.entry(&copy.box_key).or_default().push((path.as_str(), files.clone()));
         }
         for list in by_box.values() {
-            chosen.extend(crate::azure_plan::newest_copy(list).map(str::to_string));
+            chosen.extend(crate::azure_plan::winning_copy(list).map(str::to_string));
         }
         let mut out: Vec<DuplicateCopy> = copies.into_values().map(|(c, _)| c).collect();
         for c in &mut out {
             c.chosen = chosen.contains(&c.path);
         }
-        out.sort_by(|a, b| a.box_key.cmp(&b.box_key).then(b.newest.cmp(&a.newest)).then(a.path.cmp(&b.path)));
+        out.sort_by(|a, b| a.box_key.cmp(&b.box_key).then(b.files.cmp(&a.files)).then(b.newest.cmp(&a.newest)).then(a.path.cmp(&b.path)));
         Ok(out)
     }
 }

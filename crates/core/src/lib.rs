@@ -14,6 +14,7 @@ pub mod pdf;
 pub mod pipeline;
 pub mod review;
 pub mod scanner;
+pub mod selection;
 pub mod service;
 #[cfg(windows)]
 pub mod setup;

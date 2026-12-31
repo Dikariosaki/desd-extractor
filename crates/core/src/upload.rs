@@ -69,20 +69,15 @@ pub struct PassReport {
 }
 
 pub fn plan_options(cfg: &AzureConfig, now: i64) -> PlanOptions {
-    PlanOptions { prefix: cfg.prefix.clone(), now, settle_seconds: cfg.settle_minutes.max(1) * 60, max_file_bytes: cfg.max_file_mb.max(1) * 1024 * 1024 }
+    PlanOptions { prefix: cfg.prefix.clone(), now, settle_seconds: cfg.settle_minutes.max(1) * 60, max_file_bytes: cfg.max_file_mb.max(1) * 1024 * 1024, upload_duplicates: cfg.upload_duplicates }
 }
 
-/// Lee SQL y decide qué se haría, sin escribir nada (simulacro).
+/// Lee SQL y decide qué se haría con todas las cajas, sin escribir nada. La selección se aplica después.
 pub fn preview(db: &mut dyn UploadDb, cfg: &AzureConfig, now: i64) -> Result<Vec<Planned>> {
     let empresa = cfg.empresa_id.ok_or_else(|| anyhow!("elige la empresa de la planimetría"))?;
     let files = db.nas_files()?;
     let inventory = db.planimetria(empresa)?;
-    let mut planned = plan(&files, &inventory, &plan_options(cfg, now));
-    let only = normalize_box(&cfg.only_box);
-    if !only.is_empty() {
-        planned.retain(|p| normalize_box(&p.file.box_key) == only);
-    }
-    Ok(planned)
+    Ok(plan(&files, &inventory, &plan_options(cfg, now)))
 }
 
 /// Estado nuevo de un archivo a partir de la decisión y de lo que se sabía de él.
@@ -246,13 +241,19 @@ fn sync_marks(store: &mut Store, connect: &dyn Fn() -> Result<Box<dyn UploadDb>>
 }
 
 /// Las copias que el escaneo local conoce mandan sobre `NAS_FILE`: ahí la más nueva puede no estar aún.
-fn check_duplicates(planned: &mut [Planned], copies: &[DuplicateCopy]) {
+pub fn check_duplicates(planned: &mut [Planned], copies: &[DuplicateCopy], upload_duplicates: bool) {
     for p in planned.iter_mut().filter(|p| matches!(p.decision, Decision::Upload(_))) {
         let same_box: Vec<&DuplicateCopy> = copies.iter().filter(|c| normalize_box(&c.box_key) == normalize_box(&p.file.box_key)).collect();
-        if same_box.is_empty() || same_box.iter().any(|c| c.chosen && c.path == p.file.box_path) {
+        if same_box.is_empty() || (upload_duplicates && same_box.iter().any(|c| c.chosen && c.path == p.file.box_path)) {
             continue;
         }
-        let hold = if same_box.iter().any(|c| c.chosen) { Hold::DuplicadaNoElegida } else { Hold::DuplicadaEmpate };
+        let hold = if !upload_duplicates {
+            Hold::DuplicadaApagada
+        } else if same_box.iter().any(|c| c.chosen) {
+            Hold::DuplicadaNoElegida
+        } else {
+            Hold::DuplicadaEmpate
+        };
         p.decision = Decision::Hold(hold);
     }
 }
@@ -280,17 +281,22 @@ pub fn upload_planned(
     now: i64,
     keep_going: &(dyn Fn() -> bool + Sync),
 ) -> Result<PassReport> {
-    check_duplicates(&mut planned, &store.duplicate_copies()?);
+    check_duplicates(&mut planned, &store.duplicate_copies()?, cfg.upload_duplicates);
     let previous = store.blob_states()?;
     let container = cfg.container.trim();
     let states: Vec<(BlobState, Option<String>)> = planned
         .iter()
-        .map(|p| {
+        .filter_map(|p| {
+            // Caja PYS sin marcar: lo que ya está en Azure se sigue contando, sin volver a mirarlo ni subirlo.
+            if p.pys.as_deref().is_some_and(|n| !cfg.selection.includes(n)) {
+                let done = |s: &&BlobState| matches!(s.status, BlobStatus::Subido | BlobStatus::YaEstaba | BlobStatus::CambioDespues);
+                return previous.get(&p.file.path).filter(done).map(|s| (s.clone(), None));
+            }
             let blob = match &p.decision {
                 Decision::Upload(b) => Some(b.clone()),
                 Decision::Hold(_) => None,
             };
-            (next_state(p, previous.get(&p.file.path), container, now), blob)
+            Some((next_state(p, previous.get(&p.file.path), container, now), blob))
         })
         .collect();
     store.blob_save_plan(&states.iter().map(|(s, _)| s.clone()).collect::<Vec<_>>())?;
@@ -395,6 +401,7 @@ mod tests {
     use std::rc::Rc;
 
     use super::*;
+    use crate::config::Selection;
 
     #[derive(Default)]
     struct FakeBlobs {
@@ -467,7 +474,27 @@ mod tests {
     }
 
     fn cfg() -> AzureConfig {
-        AzureConfig { enabled: true, empresa_id: Some(1), prefix: "Emp".into(), ..Default::default() }
+        let selection = Selection { new_boxes: true, ..Default::default() };
+        AzureConfig { enabled: true, empresa_id: Some(1), prefix: "Emp".into(), selection, ..Default::default() }
+    }
+
+    #[test]
+    fn solo_sube_las_cajas_pys_marcadas_y_recuerda_lo_subido() {
+        let mut env = Env::new(&[("1.pdf", "%PDF-1 a %%EOF")]);
+        let blobs = FakeBlobs::default();
+        let db = env.db.clone();
+        let connect = move || Ok(Box::new(FakeDb(db.clone())) as Box<dyn UploadDb>);
+        let mut only = cfg();
+        only.selection = Selection::default();
+        only.selection.set("000999", true);
+        let r = run_pass(&mut env.store, &connect, &blobs, &only, env.later, &|| true).unwrap();
+        assert_eq!((r.uploaded, env.store.blob_states().unwrap().len()), (0, 0));
+        only.selection.set("000123", true);
+        assert_eq!(run_pass(&mut env.store, &connect, &blobs, &only, env.later, &|| true).unwrap().uploaded, 1);
+        only.selection.set("000123", false);
+        run_pass(&mut env.store, &connect, &blobs, &only, env.later, &|| true).unwrap();
+        assert_eq!(env.status_of("1.pdf"), BlobStatus::Subido);
+        assert_eq!(env.store.blob_counts().unwrap(), vec![(BlobStatus::Subido, 1, 14)]);
     }
 
     struct Env {

@@ -4,6 +4,7 @@ use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 
 pub use crate::anomaly::AnomalyConfig;
+pub use crate::selection::Selection;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
@@ -70,6 +71,8 @@ impl Default for UpdateConfig {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AzureConfig {
+    /// Se guarda como `activa`: un agente anterior a la selección de cajas no la ve y no sube nada.
+    #[serde(rename = "activa")]
     pub enabled: bool,
     pub container: String,
     /// Empresa cuya `planimetria` da el número de caja PYS.
@@ -82,13 +85,15 @@ pub struct AzureConfig {
     pub concurrency: usize,
     /// Los PDFs más grandes que esto no se suben.
     pub max_file_mb: u64,
-    /// Piloto: si no está vacío, solo se sube esta caja del NAS (p. ej. `A1234`).
-    pub only_box: String,
+    /// Subir las cajas que están en más de una carpeta (gana la copia con más PDFs).
+    pub upload_duplicates: bool,
+    /// Cajas PYS elegidas. Va al final: en TOML es una subtabla.
+    pub selection: Selection,
 }
 
 impl Default for AzureConfig {
     fn default() -> Self {
-        Self { enabled: false, container: "expedientes".into(), empresa_id: None, prefix: String::new(), settle_minutes: 30, concurrency: 4, max_file_mb: 1024, only_box: String::new() }
+        Self { enabled: false, container: "expedientes".into(), empresa_id: None, prefix: String::new(), settle_minutes: 30, concurrency: 4, max_file_mb: 1024, upload_duplicates: false, selection: Selection::default() }
     }
 }
 

@@ -10,7 +10,7 @@ use desd_core::config::{agent_config_path, agent_sqlite_path, AzureConfig, Confi
 use desd_core::cred;
 use desd_core::sqlserver::SqlClient;
 use desd_core::store::Store;
-use desd_core::upload::{preview, UploadDb};
+use desd_core::upload::{check_duplicates, preview, UploadDb};
 use desd_core::upload_store::{BlobState, BlobStatus};
 use eframe::egui::{self, RichText};
 use egui_extras::{Column, TableBuilder};
@@ -19,9 +19,28 @@ use crate::app::{App, JobMsg, Tab};
 use crate::tabs::{n, open_folder, stamp, AMBER, BLUE, GRAY, GREEN, RED};
 use crate::widgets::toggle;
 
+mod select;
+
+/// Qué se confirma en la ventana del simulacro.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Ask {
+    /// Encender la subida.
+    Enable,
+    /// Guardar otra selección de cajas, sin cambiar el interruptor.
+    Apply,
+}
+
+#[derive(Default, PartialEq, Eq)]
+enum View {
+    #[default]
+    Select,
+    Review,
+}
+
 /// Lo que haría la subida con lo que hay ahora en SQL (antes de encenderla).
 pub struct Preview {
-    /// Destino con el que se calculó: es lo único que «Encender» guarda.
+    ask: Ask,
+    /// Configuración con la que se calculó: es lo único que se guarda al confirmar.
     cfg: AzureConfig,
     files: usize,
     bytes: u64,
@@ -29,26 +48,29 @@ pub struct Preview {
     held: Vec<(String, usize)>,
 }
 
-fn summarize(cfg: AzureConfig, planned: &[Planned]) -> Preview {
+fn summarize(ask: Ask, cfg: AzureConfig, planned: &[Planned]) -> Preview {
     let mut boxes = std::collections::HashSet::new();
     let mut held: BTreeMap<&str, usize> = BTreeMap::new();
     let (mut files, mut bytes) = (0, 0);
-    for p in planned {
+    for p in planned.iter().filter(|p| p.pys.as_deref().is_none_or(|n| cfg.selection.includes(n))) {
         match &p.decision {
             Decision::Upload(_) => {
                 files += 1;
                 bytes += p.file.size;
-                boxes.insert(p.file.box_path.as_str());
+                boxes.insert(p.pys.as_deref());
             }
             Decision::Hold(h) => *held.entry(h.label()).or_default() += 1,
         }
     }
-    Preview { cfg, files, bytes, boxes: boxes.len(), held: held.into_iter().map(|(k, v)| (k.to_string(), v)).collect() }
+    Preview { ask, cfg, files, bytes, boxes: boxes.len(), held: held.into_iter().map(|(k, v)| (k.to_string(), v)).collect() }
 }
 
 pub enum AzureMsg {
     Tested { lines: Vec<(bool, String)>, companies: Vec<(i32, String)> },
-    Preview(Result<Preview, String>),
+    /// Con el número de petición: un simulacro que ya no interesa se descarta.
+    Preview(u64, Result<Preview, String>),
+    /// Con la empresa pedida: la foto de otra empresa se descarta.
+    Boxes(i32, Result<select::Snapshot, String>),
 }
 
 #[derive(Default)]
@@ -64,6 +86,10 @@ pub struct AzureTab {
     confirm: Option<Preview>,
     list: Option<(Instant, Vec<BlobState>)>,
     filter: String,
+    view: View,
+    /// Número del último simulacro pedido.
+    request: u64,
+    select: select::SelectUi,
 }
 
 fn gb(bytes: u64) -> String {
@@ -123,6 +149,7 @@ impl App {
         }
         match Config::load(&agent_config_path()) {
             Ok(c) => {
+                self.azure.select.reset(c.azure.selection.clone());
                 self.azure.form = c.azure;
                 self.azure.connection_info = connection_info();
                 self.azure.loaded = true;
@@ -133,17 +160,22 @@ impl App {
 
     /// Escribe la sección `[azure]` en la configuración del agente (la lee en su siguiente vuelta).
     fn azure_save(&mut self) -> bool {
-        self.overview_cache = None;
-        self.overview_loading = false;
         // Cambiar de destino con la subida encendida la apaga: hay que ver el simulacro del destino nuevo.
         let moved = Config::load(&agent_config_path()).is_ok_and(|c| {
             let (a, b) = (c.azure, &self.azure.form);
-            a.enabled && (a.container, a.empresa_id, a.prefix, a.only_box) != (b.container.clone(), b.empresa_id, b.prefix.clone(), b.only_box.clone())
+            a.enabled && (a.container, a.empresa_id, a.prefix) != (b.container.clone(), b.empresa_id, b.prefix.clone())
         });
         if moved {
             self.azure.form.enabled = false;
             self.toast = Some((false, "Cambió el destino: la subida queda apagada hasta que la vuelvas a encender.".into()));
         }
+        self.azure_write()
+    }
+
+    /// Escribe sin más comprobaciones (lo confirmado en el simulacro).
+    fn azure_write(&mut self) -> bool {
+        self.overview_cache = None;
+        self.overview_loading = false;
         match Config::set_azure_in(&agent_config_path(), &self.azure.form) {
             Ok(()) => true,
             Err(e) => {
@@ -161,12 +193,23 @@ impl App {
             return;
         }
         if !on {
+            // Apagar descarta cualquier simulacro pendiente: confirmarlo volvería a encender.
+            self.azure.confirm = None;
+            self.azure.request += 1;
+            self.azure.working = None;
             self.azure.form.enabled = false;
             if self.azure_save() {
                 self.toast = Some((true, "Subida a Azure apagada.".into()));
             }
             return;
         }
+        let cfg = self.azure.form.clone();
+        self.azure_dry_run(Ask::Enable, cfg);
+    }
+
+    /// Calcula qué se subiría con `cfg` y las casillas marcadas, y pide confirmación.
+    fn azure_dry_run(&mut self, ask: Ask, mut cfg: AzureConfig) {
+        cfg.selection = self.azure.select.draft.clone();
         if self.azure.connection_info.is_none() {
             self.toast = Some((false, "Guarda primero la cadena de conexión.".into()));
         } else if self.azure.form.empresa_id.is_none() {
@@ -175,32 +218,47 @@ impl App {
             self.toast = Some((false, "Escribe la carpeta destino (por ejemplo, el nombre de la empresa).".into()));
         } else if self.azure.working.is_none() {
             self.azure.working = Some("Calculando qué se subiría…");
-            let (form, tx) = (self.azure.form.clone(), self.tx.clone());
+            self.azure.request += 1;
+            let (tx, request) = (self.tx.clone(), self.azure.request);
             std::thread::spawn(move || {
                 let r = (|| -> anyhow::Result<Preview> {
                     let mut db = sql_client(&Config::load(&agent_config_path())?)?;
                     let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?.as_secs() as i64;
-                    let planned = preview(&mut db, &form, now)?;
-                    Ok(summarize(form, &planned))
+                    let mut planned = preview(&mut db, &cfg, now)?;
+                    let local = agent_sqlite_path();
+                    if local.exists() {
+                        check_duplicates(&mut planned, &Store::open(&local)?.duplicate_copies()?, cfg.upload_duplicates);
+                    }
+                    Ok(summarize(ask, cfg, &planned))
                 })();
-                let _ = tx.send(JobMsg::Azure(AzureMsg::Preview(r.map_err(|e| format!("{e:#}")))));
+                let _ = tx.send(JobMsg::Azure(AzureMsg::Preview(request, r.map_err(|e| format!("{e:#}")))));
             });
         }
     }
 
     pub fn azure_filter(&mut self, filter: String) {
         self.azure.filter = filter;
+        self.azure.view = View::Review;
     }
 
     pub fn azure_msg(&mut self, m: AzureMsg) {
-        self.azure.working = None;
+        match &m {
+            AzureMsg::Boxes(..) => {}
+            AzureMsg::Preview(request, _) if *request != self.azure.request => return,
+            _ => self.azure.working = None,
+        }
         match m {
             AzureMsg::Tested { lines, companies } => {
                 self.azure.lines = lines;
                 self.azure.companies = companies;
             }
-            AzureMsg::Preview(Ok(p)) => self.azure.confirm = Some(p),
-            AzureMsg::Preview(Err(e)) => self.azure.lines = vec![(false, format!("No se pudo calcular: {e}"))],
+            AzureMsg::Preview(_, Ok(p)) => self.azure.confirm = Some(p),
+            AzureMsg::Preview(_, Err(e)) => self.azure.lines = vec![(false, format!("No se pudo calcular: {e}"))],
+            AzureMsg::Boxes(empresa, r) => {
+                if self.azure.form.empresa_id == Some(empresa) {
+                    self.azure.select.loaded(r);
+                }
+            }
         }
     }
 
@@ -219,8 +277,8 @@ impl App {
         }
         let o = self.overview(ui);
         let enabled = o.azure.as_ref().is_some_and(|a| a.enabled);
-        if let Some(a) = o.azure.as_ref().filter(|a| a.enabled && !a.only_box.trim().is_empty()) {
-            ui.colored_label(AMBER, format!("Piloto: solo se sube la caja {}.", a.only_box.trim()));
+        if o.azure.as_ref().is_some_and(|a| a.enabled && a.selection.is_empty()) {
+            ui.colored_label(AMBER, "Encendida, pero no hay ninguna caja marcada: no sube nada.");
         }
         self.azure.form.enabled = enabled;
 
@@ -237,10 +295,13 @@ impl App {
         });
         let version = o.agent.status.as_ref().and_then(|s| s.get("version")).and_then(|v| v.as_str()).unwrap_or("");
         if !version.is_empty() && version != desd_core::update::CURRENT_VERSION {
-            ui.colored_label(AMBER, format!("El agente en marcha es {version} y esta aplicación {}: reinstálalo desde «Instalación» para que suba a Azure.", desd_core::update::CURRENT_VERSION));
+            ui.colored_label(AMBER, format!("El agente en marcha es {version} y esta aplicación {}: reinstálalo desde «Instalación» hasta entonces puede no subir lo que marques aquí.", desd_core::update::CURRENT_VERSION));
         }
 
-        egui::CollapsingHeader::new("Conexión y destino").default_open(!enabled).show(ui, |ui| {
+        // Mientras se calcula o hay algo por confirmar no se toca nada más; apagar siempre se puede.
+        let busy = self.azure.working.is_some() || self.azure.confirm.is_some();
+        ui.add_enabled_ui(!busy, |ui| {
+        egui::CollapsingHeader::new("Conexión y destino").default_open(self.azure.connection_info.is_none() || self.azure.form.empresa_id.is_none()).show(ui, |ui| {
             egui::Grid::new("azure_form").num_columns(2).spacing([14.0, 8.0]).show(ui, |ui| {
                 ui.label("Cadena de conexión");
                 ui.horizontal(|ui| {
@@ -289,7 +350,10 @@ impl App {
                         ui.label("Pulsa «Probar conexión» para cargar la lista.");
                     }
                     for (id, name) in self.azure.companies.clone() {
-                        if ui.selectable_label(current == Some(id), &name).clicked() {
+                        if ui.selectable_label(current == Some(id), &name).clicked() && current != Some(id) {
+                            // Los números de caja PYS son de cada empresa: la selección anterior no sirve.
+                            self.azure.form.selection = Default::default();
+                            self.azure.select.reset(Default::default());
                             self.azure.form.empresa_id = Some(id);
                             self.azure.form.prefix = name;
                         }
@@ -298,9 +362,6 @@ impl App {
                 ui.end_row();
                 ui.label("Carpeta destino");
                 ui.add(egui::TextEdit::singleline(&mut self.azure.form.prefix).desired_width(220.0));
-                ui.end_row();
-                ui.label("Solo una caja (piloto)");
-                ui.add(egui::TextEdit::singleline(&mut self.azure.form.only_box).desired_width(220.0).hint_text("vacío = todas; p. ej. A1234"));
                 ui.end_row();
                 ui.label("Espera antes de subir");
                 ui.add(egui::DragValue::new(&mut self.azure.form.settle_minutes).range(1..=1440).suffix(" min sin cambios"));
@@ -320,6 +381,7 @@ impl App {
                     });
                 }
             });
+        });
         });
         for (ok, m) in &self.azure.lines {
             ui.colored_label(if *ok { GREEN } else { RED }, m);
@@ -356,7 +418,17 @@ impl App {
         if !o.azure_error.is_empty() {
             ui.colored_label(RED, &o.azure_error);
         }
-        self.ui_azure_list(ui);
+        ui.horizontal(|ui| {
+            ui.selectable_value(&mut self.azure.view, View::Select, "Qué subir");
+            ui.selectable_value(&mut self.azure.view, View::Review, "Por revisar");
+        });
+        match self.azure.view {
+            View::Select => {
+                let busy = self.azure.working.is_some() || self.azure.confirm.is_some();
+                ui.add_enabled_ui(!busy, |ui| self.ui_select(ui));
+            }
+            View::Review => self.ui_azure_list(ui),
+        }
         self.ui_azure_confirm(ui);
     }
 
@@ -435,12 +507,18 @@ impl App {
         let Some(p) = &self.azure.confirm else { return };
         let destination = format!("{}/{}/…", p.cfg.container.trim(), p.cfg.prefix.trim_matches(['/', ' ']));
         let mut answer = None;
-        egui::Window::new("¿Encender la subida a Azure?").collapsible(false).resizable(false).anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0]).show(ui.ctx(), |ui| {
+        let (title, button) = match p.ask {
+            Ask::Enable => ("¿Encender la subida a Azure?", "Encender"),
+            Ask::Apply if self.azure.form.enabled => ("¿Subir esta selección?", "Subir esta selección"),
+            Ask::Apply => ("¿Guardar esta selección?", "Guardar (la subida sigue apagada)"),
+        };
+        egui::Window::new(title).collapsible(false).resizable(false).anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0]).show(ui.ctx(), |ui| {
             ui.label(RichText::new(format!("Se subirían {} PDFs ({}) de {} cajas.", n(p.files as i64), gb(p.bytes), n(p.boxes as i64))).strong());
             ui.label(format!("Destino: {destination}"));
-            if !p.cfg.only_box.trim().is_empty() {
-                ui.colored_label(AMBER, format!("Piloto: solo la caja {}.", p.cfg.only_box.trim()));
+            if p.cfg.selection.is_empty() {
+                ui.colored_label(AMBER, "No has marcado ninguna caja: no se subirá nada.");
             }
+            ui.label(if p.cfg.upload_duplicates { "Cajas duplicadas: sube la copia con más PDF." } else { "Cajas duplicadas: no se suben." });
             if !p.held.is_empty() {
                 ui.add_space(6.0);
                 ui.label("No se suben:");
@@ -451,7 +529,7 @@ impl App {
             ui.add_space(6.0);
             ui.weak("Nunca se sobrescribe lo que ya esté en Azure. Los que ya existan no se vuelven a subir.");
             ui.horizontal(|ui| {
-                if ui.button("Encender").clicked() {
+                if ui.button(button).clicked() {
                     answer = Some(true);
                 }
                 if ui.button("Cancelar").clicked() {
@@ -462,10 +540,14 @@ impl App {
         if let Some(yes) = answer {
             let Some(p) = self.azure.confirm.take() else { return };
             if yes {
+                let enabled = p.ask == Ask::Enable || self.azure.form.enabled;
+                self.azure.select.draft = p.cfg.selection.clone();
+                self.azure.select.invalidate();
                 self.azure.form = p.cfg;
-                self.azure.form.enabled = true;
-                if self.azure_save() {
-                    self.toast = Some((true, "Subida encendida: el agente empieza en unos segundos.".into()));
+                self.azure.form.enabled = enabled;
+                if self.azure_write() {
+                    let msg = if enabled { "Guardado: el agente empieza en unos segundos." } else { "Selección guardada. Enciende la subida cuando quieras." };
+                    self.toast = Some((true, msg.into()));
                 }
             }
         }
