@@ -35,7 +35,7 @@ El agente puede subir a un contenedor de Azure los PDF cuya caja esté en la tab
 3. *¿Qué cajas se suben?*: marca las cajas PYS (una a una, con Shift o por rango desde–hasta) y pulsa *Revisar y guardar*. Solo sube lo marcado; las cajas nuevas solo si activas *Incluir las cajas nuevas*.
 4. Enciende el interruptor (subida **automática**): primero se muestra un simulacro de lo que se subiría y lo que se retiene. El avance y lo que falta por revisar están en *¿Cómo va?*.
 
-Si no quieres la automática, en el paso 2 elige **Manual**, marca un rango de cajas PYS y pulsa *Subir ahora*: se suben una sola vez.
+Si no quieres la automática, en el paso 2 elige **Manual**, marca un rango de cajas PYS (o usa *Pegar lista de cajas* con la columna copiada de Excel) y pulsa *Subir ahora*: se suben una sola vez.
 
 Si borras algo en Azure, la aplicación no se entera sola: *¿Cómo va?* → *Volver a comprobar en Azure* lo deja pendiente y corrige las columnas `BLOB_*`.
 

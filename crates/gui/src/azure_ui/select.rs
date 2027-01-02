@@ -5,7 +5,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use desd_core::azure_plan::{plan, pys_folder, NasFile, Planimetria};
 use desd_core::config::{agent_config_path, agent_sqlite_path, Config};
-use desd_core::selection::{box_rows, pys_range, BoxRow, RowKind, Selection};
+use desd_core::selection::{box_rows, pys_list, pys_range, BoxRow, RowKind, Selection};
 use desd_core::store::Store;
 use desd_core::upload::{check_duplicates, plan_options, UploadDb};
 use eframe::egui::{self, RichText};
@@ -33,6 +33,15 @@ pub struct Snapshot {
     pub planimetria: Vec<Planimetria>,
 }
 
+/// Ventana «Pegar lista de cajas».
+#[derive(Default)]
+struct Paste {
+    text: String,
+    result: String,
+    /// Números pegados que no salen en la tabla.
+    missing: Vec<String>,
+}
+
 #[derive(Default)]
 pub struct SelectUi {
     data: Option<Snapshot>,
@@ -52,6 +61,7 @@ pub struct SelectUi {
     /// `true`: se está eligiendo una subida a mano. `draft` es la selección a la vista y `other` la otra.
     manual: bool,
     other: Selection,
+    paste: Option<Paste>,
 }
 
 impl SelectUi {
@@ -179,6 +189,7 @@ impl App {
         let mut apply = false;
         let mut discard = false;
         let mut cancel = false;
+        let mut open_paste = false;
         let o = self.overview(ui);
         let pending = o.manual_pending();
         {
@@ -223,6 +234,7 @@ impl App {
                             apply = ui.add_enabled(ready && boxes > 0 && !o.agent_differs(), theme::primary("Subir ahora →")).on_disabled_hover_text("Marca alguna caja. El agente tiene que estar en la misma versión que la aplicación.").clicked();
                             discard = ui.add_enabled(boxes > 0, second("Limpiar")).clicked();
                         }
+                        open_paste = ui.add_enabled(sel.data.is_some(), second("Pegar lista de cajas")).clicked();
                     });
                 });
             });
@@ -506,10 +518,63 @@ impl App {
         if cancel {
             self.azure_cancel_manual();
         }
+        if open_paste {
+            self.azure.select.paste = Some(Paste::default());
+        }
+        self.ui_paste(ui);
     }
 }
 
 /// Título y explicación al lado de un interruptor.
+impl App {
+    /// Marca de golpe los números de caja PYS que se peguen.
+    fn ui_paste(&mut self, ui: &mut egui::Ui) {
+        let sel = &mut self.azure.select;
+        let Some(paste) = &mut sel.paste else { return };
+        let mut mark = false;
+        let mut close = false;
+        let frame = theme::card_frame().corner_radius(14).inner_margin(egui::Margin::symmetric(24, 20));
+        let modal = egui::Modal::new(egui::Id::unique("azure_paste")).frame(frame).show(ui.ctx(), |ui| {
+            ui.set_width(520.0);
+            ui.spacing_mut().item_spacing.y = 10.0;
+            theme::title(ui, "Pegar lista de cajas", "Copia la columna «Caja PYS» de Excel y pégala aquí.");
+            egui::ScrollArea::vertical().max_height(220.0).show(ui, |ui| {
+                ui.add(egui::TextEdit::multiline(&mut paste.text).desired_width(f32::INFINITY).desired_rows(9).hint_text("000121\n000122\n000125"));
+            });
+            if !paste.result.is_empty() {
+                ui.label(theme::bold(&paste.result, 14.0));
+            }
+            if !paste.missing.is_empty() && ui.button("Copiar las que no aparecen").clicked() {
+                ui.ctx().copy_text(paste.missing.join("\n"));
+            }
+            ui.horizontal(|ui| ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                mark = ui.add_enabled(!paste.text.trim().is_empty(), theme::primary("Marcar estas")).clicked();
+                close = ui.add(egui::Button::new("Cerrar").min_size(egui::vec2(0.0, 36.0))).clicked();
+            }));
+        });
+        if mark {
+            let (mut wanted, other) = pys_list(&paste.text);
+            let asked = wanted.len();
+            for pys in sel.rows.iter().filter_map(|r| r.pys.as_deref()) {
+                if pys_folder(pys).is_some_and(|p| wanted.remove(&p)) {
+                    sel.draft.set(pys, true);
+                }
+            }
+            paste.result = format!("Marcadas {} de {} cajas pegadas.", n((asked - wanted.len()) as i64), n(asked as i64));
+            if !wanted.is_empty() {
+                paste.result.push_str(&format!(" No aparecen en la tabla: {} (no están en planimetría o en la NAS).", n(wanted.len() as i64)));
+            }
+            if other > 0 {
+                paste.result.push_str(&format!(" Textos ignorados por no ser números: {}.", n(other as i64)));
+            }
+            paste.missing = wanted.into_iter().collect();
+        }
+        if close || modal.should_close() {
+            sel.paste = None;
+        }
+    }
+}
+
 fn switch_text(ui: &mut egui::Ui, title: &str, detail: &str, short: bool) {
     ui.vertical(|ui| {
         ui.spacing_mut().item_spacing.y = 1.0;

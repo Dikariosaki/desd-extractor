@@ -45,6 +45,22 @@ impl Selection {
     }
 }
 
+/// Números de caja PYS de un texto pegado (una columna de Excel, comas, espacios…).
+/// Devuelve los números y cuántos trozos no eran un número de caja.
+pub fn pys_list(text: &str) -> (BTreeSet<String>, usize) {
+    let mut found = BTreeSet::new();
+    let mut other = 0;
+    for token in text.split(|c: char| c.is_whitespace() || c == ',' || c == ';').filter(|t| !t.is_empty()) {
+        match pys_folder(token) {
+            Some(pys) => {
+                found.insert(pys);
+            }
+            None => other += 1,
+        }
+    }
+    (found, other)
+}
+
 /// Rango de cajas PYS escrito por el usuario (`121` y `000121` son la misma), en cualquier orden.
 pub fn pys_range(from: &str, to: &str) -> Option<RangeInclusive<u64>> {
     let number = |s: &str| pys_folder(s)?.parse::<u64>().ok();
@@ -236,5 +252,17 @@ mod tests {
         let on = PlanOptions { upload_duplicates: true, ..opts };
         let rows = box_rows(&plan(&files, &inventory, &on), &HashMap::new(), "c", true);
         assert_eq!((rows[0].files, rows[0].note.as_str()), (2, "Duplicada · Pendiente"));
+    }
+}
+
+#[cfg(test)]
+mod list_tests {
+    use super::pys_list;
+
+    #[test]
+    fn lee_una_columna_pegada() {
+        let (found, other) = pys_list("Caja PYS\r\n000009\r\n9\t20002394, 20002396;\n\nC2835");
+        assert_eq!(found.into_iter().collect::<Vec<_>>(), ["000009", "20002394", "20002396"]);
+        assert_eq!(other, 3);
     }
 }
