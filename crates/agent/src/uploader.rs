@@ -13,7 +13,7 @@ use desd_core::azure::{parse_connection_string, AzureBlobs};
 use desd_core::config::{AzureConfig, Config};
 use desd_core::cred;
 use desd_core::sqlserver::SqlClient;
-use desd_core::store::Store;
+use desd_core::store::{is_busy, Store};
 use desd_core::upload_store::BlobStatus;
 use desd_core::upload::{preview, upload_planned, verify_uploaded, PassReport, UploadDb, VerifyReport};
 
@@ -27,6 +27,13 @@ const MANUAL_ATTEMPTS: u32 = 4;
 const MANUAL_EXPIRES: u64 = 24 * 3600;
 /// Cada cuánto se mira si se encendió el interruptor.
 const WHILE_OFF: Duration = Duration::from_secs(10);
+/// La sincronización escribe en la misma base: aquí se espera lo que haga falta.
+const LOCK_WAIT: Duration = Duration::from_secs(5 * 60);
+
+/// Base ocupada se reintenta enseguida; el resto de fallos generales, más tarde.
+fn retry_in(e: &anyhow::Error) -> Duration {
+    if is_busy(e) { Duration::from_secs(15) } else { AFTER_ERROR }
+}
 
 fn current(cfg_path: &Path) -> Option<AzureConfig> {
     Config::load(cfg_path).ok().map(|c| c.azure)
@@ -133,11 +140,11 @@ fn run(cfg_path: &Path, stop: &AtomicBool) {
             std::thread::sleep(WHILE_OFF);
             continue;
         };
-        let mut store = match Store::open(Path::new(&cfg.sqlite_path)) {
+        let mut store = match Store::open(Path::new(&cfg.sqlite_path)).and_then(|s| s.wait_for_lock(LOCK_WAIT).map(|()| s)) {
             Ok(s) => s,
             Err(e) => {
                 log("ERROR", format!("Azure: {e:#}"));
-                nap(AFTER_ERROR, cfg_path, stop, &cfg.azure);
+                nap(retry_in(&e), cfg_path, stop, &cfg.azure);
                 continue;
             }
         };
@@ -176,7 +183,7 @@ fn run(cfg_path: &Path, stop: &AtomicBool) {
                 log("ERROR", format!("Azure {error}"));
                 let _ = store.set_meta("azure_state", "error");
                 let _ = store.set_meta("azure_error", &error);
-                nap(AFTER_ERROR, cfg_path, stop, &cfg.azure);
+                nap(retry_in(&e), cfg_path, stop, &cfg.azure);
                 continue;
             }
         };
@@ -218,7 +225,7 @@ fn run(cfg_path: &Path, stop: &AtomicBool) {
                     ("al día", check_error.take().unwrap_or_default(), Duration::from_secs(cfg.agent.interval_minutes.max(1) * 60))
                 }
             }
-            Err(e) => ("error", desd_core::azure::redact(&format!("{e:#}")), AFTER_ERROR),
+            Err(e) => ("error", desd_core::azure::redact(&format!("{e:#}")), retry_in(&e)),
         };
         if !error.is_empty() && error != last_error {
             log("ERROR", format!("Azure: {error}"));

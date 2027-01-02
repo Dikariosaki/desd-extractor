@@ -105,6 +105,11 @@ pub struct Store {
     pub(crate) conn: Connection,
 }
 
+/// ¿El fallo es solo que otro tenía la base ocupada? Se reintenta pronto.
+pub fn is_busy(e: &anyhow::Error) -> bool {
+    e.chain().any(|c| c.downcast_ref::<rusqlite::Error>().is_some_and(|e| e.sqlite_error_code() == Some(rusqlite::ErrorCode::DatabaseBusy)))
+}
+
 const SCHEMA: &str = "
 CREATE TABLE IF NOT EXISTS runs(
   id INTEGER PRIMARY KEY, started_at TEXT NOT NULL, finished_at TEXT NOT NULL DEFAULT '',
@@ -195,6 +200,12 @@ impl Store {
             }
         }
         Ok(Self { conn })
+    }
+
+    /// Cuánto esperar a que otro termine de escribir (10 s por defecto). El agente espera más: sincroniza
+    /// y sube a la vez sobre la misma base.
+    pub fn wait_for_lock(&self, wait: std::time::Duration) -> Result<()> {
+        Ok(self.conn.busy_timeout(wait)?)
     }
 
     // ───── escaneo ─────
@@ -511,6 +522,25 @@ fn map_run(r: &rusqlite::Row<'_>) -> rusqlite::Result<RunInfo> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn base_ocupada_se_reconoce_y_se_espera() {
+        let d = tempfile::tempdir().unwrap();
+        let path = d.path().join("t.db");
+        let s = Store::open(&path).unwrap();
+        let other = Connection::open(&path).unwrap();
+        other.execute_batch("BEGIN IMMEDIATE").unwrap();
+        s.wait_for_lock(std::time::Duration::ZERO).unwrap();
+        assert!(is_busy(&s.set_meta("k", "v").unwrap_err()));
+        s.wait_for_lock(std::time::Duration::from_secs(30)).unwrap();
+        let release = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(300));
+            other.execute_batch("COMMIT").unwrap();
+        });
+        s.set_meta("k", "v").unwrap();
+        release.join().unwrap();
+        assert!(!is_busy(&anyhow::anyhow!("otra cosa")));
+    }
 
     fn file(path: &str, loc: &str, size: u64, pages: Option<u32>, err: Option<&str>) -> FileResult {
         FileResult {
