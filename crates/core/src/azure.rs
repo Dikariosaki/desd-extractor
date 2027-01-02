@@ -49,9 +49,23 @@ fn is_loopback(endpoint: &str) -> bool {
     host == "127.0.0.1" || host.eq_ignore_ascii_case("localhost")
 }
 
+/// Convierte una URL SAS pegada tal cual (`https://cuenta.blob…/contenedor?sv=…&sig=…`) en cadena de
+/// conexión; lo demás lo devuelve igual. El contenedor de la URL no se usa: se elige en su campo.
+pub fn connection_string(text: &str) -> String {
+    let text = text.trim();
+    let url = text.strip_prefix("https://").and_then(|rest| rest.split_once('?'));
+    match url {
+        Some((path, sas)) => {
+            let host = path.split('/').next().unwrap_or(path);
+            format!("BlobEndpoint=https://{host};SharedAccessSignature={sas}")
+        }
+        None => text.to_string(),
+    }
+}
+
 pub fn parse_connection_string(text: &str) -> Result<Connection> {
     let mut parts: HashMap<String, String> = HashMap::new();
-    for part in text.trim().split(';').map(str::trim).filter(|p| !p.is_empty()) {
+    for part in connection_string(text).split(';').map(str::trim).filter(|p| !p.is_empty()) {
         let (k, v) = part.split_once('=').ok_or_else(|| anyhow!("la cadena de conexión tiene un trozo sin «=»"))?;
         parts.insert(k.trim().to_ascii_lowercase(), v.trim().to_string());
     }
@@ -76,6 +90,9 @@ pub fn parse_connection_string(text: &str) -> Result<Connection> {
     let (key, sas) = (get("accountkey"), get("sharedaccesssignature"));
     if key.is_none() && sas.is_none() {
         bail!("la cadena de conexión no trae AccountKey ni SharedAccessSignature");
+    }
+    if key.is_none() && !sas.as_deref().is_some_and(|s| s.trim_start_matches('?').split('&').any(|p| p.strip_prefix("sig=").is_some_and(|v| !v.is_empty()))) {
+        bail!("la firma está incompleta: falta lo que va después de «sig=»");
     }
     Ok(Connection { account, endpoint, key, sas })
 }
@@ -190,6 +207,16 @@ mod tests {
         assert_eq!((c.account.as_str(), c.kind()), ("cuenta", "SAS"));
         assert_eq!(c.sas_expiry().as_deref(), Some("2027-01-01T00:00:00Z"));
         assert!(AzureBlobs::new(&c, "expedientes").is_ok());
+    }
+
+    #[test]
+    fn url_sas_de_contenedor_pegada_tal_cual() {
+        let url = " https://cuenta.blob.core.windows.net/expedientes?sv=2025-07-05&spr=https&si=politica&sr=c&sig=abc%3D ";
+        assert_eq!(connection_string(url), "BlobEndpoint=https://cuenta.blob.core.windows.net;SharedAccessSignature=sv=2025-07-05&spr=https&si=politica&sr=c&sig=abc%3D");
+        let c = parse_connection_string(url).unwrap();
+        assert_eq!((c.account.as_str(), c.endpoint.as_str(), c.kind()), ("cuenta", "https://cuenta.blob.core.windows.net", "SAS"));
+        assert!(AzureBlobs::new(&c, "expedientes").is_ok());
+        assert!(parse_connection_string("https://cuenta.blob.core.windows.net/expedientes?sv=2025-07-05&sig=").is_err());
     }
 
     #[test]

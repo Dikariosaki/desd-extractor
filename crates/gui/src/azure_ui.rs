@@ -4,7 +4,7 @@
 use std::collections::BTreeMap;
 use std::time::{Duration, Instant};
 
-use desd_core::azure::{parse_connection_string, redact, AzureBlobs};
+use desd_core::azure::{connection_string, parse_connection_string, redact, AzureBlobs};
 use desd_core::azure_plan::{Decision, Planned};
 use desd_core::config::{agent_config_path, agent_sqlite_path, AzureConfig, Config};
 use desd_core::cred;
@@ -421,10 +421,11 @@ impl App {
             if self.azure.connection_info.is_none() || self.azure.changing_key {
                 ui.horizontal(|ui| {
                     let width = (ui.available_width() - 260.0).clamp(200.0, 480.0);
-                    ui.add(egui::TextEdit::singleline(&mut self.azure.connection_input).password(true).desired_width(width).margin(egui::Margin::symmetric(10, 6)).hint_text("pega aquí la del Blob (clave o SAS)"));
+                    ui.add(egui::TextEdit::singleline(&mut self.azure.connection_input).password(true).desired_width(width).margin(egui::Margin::symmetric(10, 6)).hint_text("pega la cadena de conexión o la URL SAS"));
                     if ui.add_enabled(!self.azure.connection_input.trim().is_empty(), egui::Button::new("Guardar clave")).clicked() {
                         let text = std::mem::take(&mut self.azure.connection_input);
-                        match parse_connection_string(&text).and_then(|_| cred::store_azure(&text)) {
+                        // Se guarda ya convertida: así la lee también un agente de una versión anterior.
+                        match parse_connection_string(&text).and_then(|_| cred::store_azure(&connection_string(&text))) {
                             Ok(()) => {
                                 self.azure.connection_info = connection_info();
                                 self.azure.changing_key = false;
@@ -446,7 +447,7 @@ impl App {
                     }
                 });
             }
-            ui.label(RichText::new("La clave es la «cadena de conexión» (o SAS) del almacenamiento; la entrega quien administra Azure. Recomendado: un SAS solo con permisos de leer, crear y listar. Se guarda protegida en Windows y no vuelve a mostrarse.").size(12.5).color(p.muted));
+            ui.label(RichText::new("La clave es la «cadena de conexión» o la URL SAS del almacenamiento; la entrega quien administra Azure. Recomendado: un SAS solo con permisos de leer, crear y listar. Se guarda protegida en Windows y no vuelve a mostrarse.").size(12.5).color(p.muted));
             for (ok, m) in &self.azure.lines {
                 ui.colored_label(if *ok { p.green } else { p.red }, m);
             }

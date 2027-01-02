@@ -31,7 +31,7 @@ para la configuración.
 El agente puede subir a un contenedor de Azure los PDF cuya caja esté en la tabla `planimetria`, como `<carpeta>/<caja PYS a 6 dígitos>/<nombre>.pdf`.
 
 1. **Agente** → *Tablas y servicio* → *Crear tablas NAS* (añade las columnas `BLOB_*`). El usuario SQL del agente necesita `SELECT` en `planimetria` y `empresa`.
-2. **Subir a Azure** → *¿A dónde se suben?*: pega la cadena de conexión (queda en el Administrador de credenciales de Windows; mejor un SAS con permisos leer, crear y listar), pulsa *Guardar y probar* y elige la empresa.
+2. **Subir a Azure** → *¿A dónde se suben?*: pega la cadena de conexión o la URL SAS (queda en el Administrador de credenciales de Windows; mejor un SAS con permisos leer, crear y listar), pulsa *Guardar y probar* y elige la empresa.
 3. *¿Qué cajas se suben?*: marca las cajas PYS (una a una, con Shift o por rango desde–hasta) y pulsa *Revisar y guardar*. Solo sube lo marcado; las cajas nuevas solo si activas *Incluir las cajas nuevas*.
 4. Enciende el interruptor: primero se muestra un simulacro de lo que se subiría y lo que se retiene. El avance y lo que falta por revisar están en *¿Cómo va?*.
 
