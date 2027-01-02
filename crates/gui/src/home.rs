@@ -25,6 +25,11 @@ pub struct Overview {
     pub azure_last: String,
     pub duplicated_boxes: usize,
     pub misnamed: usize,
+    /// Último pedido de subida manual y de comprobación que el agente ya atendió.
+    pub manual_done: u64,
+    pub manual_result: String,
+    pub recheck_done: u64,
+    pub recheck_result: String,
 }
 
 impl Overview {
@@ -34,6 +39,22 @@ impl Overview {
 
     pub fn bytes(&self, s: BlobStatus) -> u64 {
         self.counts.iter().find(|c| c.0 == s).map_or(0, |c| c.2)
+    }
+
+    /// Cajas de la subida manual que el agente todavía no ha terminado.
+    pub fn manual_pending(&self) -> Option<usize> {
+        let m = &self.azure.as_ref()?.manual;
+        (m.id > self.manual_done && !m.boxes.is_empty()).then_some(m.boxes.len())
+    }
+
+    /// Un agente de otra versión no atiende la subida manual ni la comprobación.
+    pub fn agent_differs(&self) -> bool {
+        let version = self.agent.status.as_ref().and_then(|s| s.get("version")).and_then(|v| v.as_str());
+        version.is_some_and(|v| !v.is_empty() && v != desd_core::update::CURRENT_VERSION)
+    }
+
+    pub fn rechecking(&self) -> bool {
+        self.azure.as_ref().is_some_and(|a| a.recheck > self.recheck_done)
     }
 }
 
@@ -51,6 +72,10 @@ fn load_overview() -> Overview {
     o.counts = store.blob_counts().unwrap_or_default();
     let meta = |k| store.meta(k).ok().flatten().unwrap_or_default();
     (o.azure_state, o.azure_error, o.azure_last) = (meta("azure_state"), meta("azure_error"), meta("azure_last_pass"));
+    o.manual_done = meta("azure_manual_done").parse().unwrap_or(0);
+    o.manual_result = meta("azure_manual_result");
+    o.recheck_done = meta("azure_recheck_done").parse().unwrap_or(0);
+    o.recheck_result = meta("azure_recheck_result");
     let mut boxes: Vec<String> = store.duplicate_copies().unwrap_or_default().into_iter().map(|c| c.box_key).collect();
     boxes.dedup();
     o.duplicated_boxes = boxes.len();
@@ -106,10 +131,12 @@ impl App {
         // «Al día» solo si de verdad no hay nada que lo impida.
         let (headline, tone, pill) = if o.azure.is_none() {
             ("Subida a Azure", Tone::Gray, "Sin configurar")
-        } else if !enabled {
-            ("La subida a Azure está apagada", Tone::Gray, "Apagada")
-        } else if !o.azure_error.is_empty() {
+        } else if !o.azure_error.is_empty() && (enabled || o.manual_pending().is_some()) {
             ("La subida a Azure tiene un error", Tone::Red, "Con error")
+        } else if o.manual_pending().is_some() {
+            ("Subiendo a mano las cajas elegidas", Tone::Blue, "Manual")
+        } else if !enabled {
+            ("La subida automática está apagada", Tone::Gray, "Apagada")
         } else if o.azure.as_ref().is_some_and(|a| a.selection.is_empty()) {
             ("Encendida, pero no hay cajas marcadas", Tone::Amber, "Sin cajas")
         } else if waiting > 0 {
@@ -134,7 +161,7 @@ impl App {
                             if toggle(ui, a.enabled).clicked() {
                                 self.azure_toggle(!a.enabled);
                             }
-                            ui.label(theme::bold(if a.enabled { "Subida a Azure encendida" } else { "Subida a Azure apagada" }, 14.0));
+                            ui.label(theme::bold(if a.enabled { "Subida automática encendida" } else { "Subida automática apagada" }, 14.0));
                         });
                     }
                     ui.with_layout(egui::Layout::left_to_right(egui::Align::Min), |ui| theme::title(ui, "Inicio", &subtitle));

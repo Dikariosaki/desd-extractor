@@ -6,7 +6,7 @@ use std::time::{Duration, Instant};
 
 use desd_core::azure::{connection_string, parse_connection_string, redact, AzureBlobs};
 use desd_core::azure_plan::{Decision, Planned};
-use desd_core::config::{agent_config_path, agent_sqlite_path, AzureConfig, Config};
+use desd_core::config::{agent_config_path, agent_sqlite_path, AzureConfig, Config, ManualUpload};
 use desd_core::cred;
 use desd_core::sqlserver::SqlClient;
 use desd_core::store::Store;
@@ -30,6 +30,8 @@ pub enum Ask {
     Enable,
     /// Guardar otra selección de cajas, sin cambiar el interruptor.
     Apply,
+    /// Subir una sola vez las cajas elegidas a mano.
+    Manual,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -54,7 +56,7 @@ fn summarize(ask: Ask, cfg: AzureConfig, planned: &[Planned]) -> Preview {
     let mut boxes = std::collections::HashSet::new();
     let mut held: BTreeMap<&str, usize> = BTreeMap::new();
     let (mut files, mut bytes) = (0, 0);
-    for p in planned.iter().filter(|p| p.pys.as_deref().is_none_or(|n| cfg.selection.includes(n))) {
+    for p in planned.iter().filter(|p| p.pys.as_deref().map_or(ask != Ask::Manual, |n| cfg.selection.includes(n))) {
         match &p.decision {
             Decision::Upload(_) => {
                 files += 1;
@@ -171,20 +173,42 @@ impl App {
         self.azure_write()
     }
 
-    /// Escribe sin más comprobaciones (lo confirmado en el simulacro).
+    fn azure_cancel_manual(&mut self) {
+        if self.azure_patch(|a| a.manual.boxes.clear()) {
+            self.toast = Some((true, "Subida manual cancelada. Lo ya subido se queda en Azure.".into()));
+        }
+    }
+
+    /// Escribe el formulario. Los pedidos al agente (subida manual y comprobación) salen de lo guardado,
+    /// nunca del formulario, y una subida manual no sobrevive a un cambio de destino.
     fn azure_write(&mut self) -> bool {
-        let cfg = self.azure.form.clone();
-        self.azure_store(&cfg)
+        let mut cfg = self.azure.form.clone();
+        if let Ok(c) = Config::load(&agent_config_path()) {
+            let saved = c.azure;
+            (cfg.manual, cfg.recheck) = (saved.manual.clone(), saved.recheck);
+            if (&saved.container, saved.empresa_id, &saved.prefix) != (&cfg.container, cfg.empresa_id, &cfg.prefix) {
+                cfg.manual.boxes.clear();
+            }
+        }
+        let written = self.azure_store(&cfg);
+        if written {
+            (self.azure.form.manual, self.azure.form.recheck) = (cfg.manual, cfg.recheck);
+        }
+        written
     }
 
     /// Cambia un interruptor sobre lo ya guardado, sin arrastrar lo que esté a medio editar en el paso 1.
     fn azure_patch(&mut self, change: impl Fn(&mut AzureConfig)) -> bool {
-        change(&mut self.azure.form);
         match Config::load(&agent_config_path()) {
             Ok(c) => {
                 let mut saved = c.azure;
                 change(&mut saved);
-                self.azure_store(&saved)
+                // Al formulario solo llega si de verdad se guardó.
+                let written = self.azure_store(&saved);
+                if written {
+                    change(&mut self.azure.form);
+                }
+                written
             }
             Err(e) => {
                 self.toast = Some((false, format!("No se pudo guardar: {e:#}")));
@@ -219,7 +243,7 @@ impl App {
             self.azure.working = None;
             self.azure.form.enabled = false;
             if self.azure_patch(|a| a.enabled = false) {
-                self.toast = Some((true, "Subida a Azure apagada.".into()));
+                self.toast = Some((true, "Subida automática apagada.".into()));
             }
             return;
         }
@@ -229,8 +253,13 @@ impl App {
 
     /// Calcula qué se subiría con `cfg` y las casillas marcadas, y pide confirmación.
     fn azure_dry_run(&mut self, ask: Ask, mut cfg: AzureConfig) {
-        cfg.selection = self.azure.select.draft.clone();
-        if self.azure.connection_info.is_none() {
+        cfg.selection = if ask == Ask::Manual { self.azure.select.manual_draft().clone() } else { self.azure.select.auto_draft().clone() };
+        let (saved, form) = (Config::load(&agent_config_path()).ok().map(|c| c.azure), &self.azure.form);
+        // La manual usa el destino guardado: no puede haber cambios a medias en el paso 1.
+        let unsaved = saved.is_some_and(|a| (a.container, a.empresa_id, a.prefix) != (form.container.clone(), form.empresa_id, form.prefix.clone()));
+        if ask == Ask::Manual && unsaved {
+            self.toast = Some((false, "Guarda primero el destino en «¿A dónde se suben?».".into()));
+        } else if self.azure.connection_info.is_none() {
             self.toast = Some((false, "Guarda primero la cadena de conexión.".into()));
         } else if self.azure.form.empresa_id.is_none() {
             self.toast = Some((false, "Elige la empresa (pulsa «Probar conexión» para cargar la lista).".into()));
@@ -319,7 +348,7 @@ impl App {
                     if toggle(ui, enabled).clicked() {
                         self.azure_toggle(!enabled);
                     }
-                    ui.label(theme::bold(if enabled { "Subida encendida" } else { "Subida apagada" }, 14.0));
+                    ui.label(theme::bold(if enabled { "Automática encendida" } else { "Automática apagada" }, 14.0));
                 });
                 if let Some(w) = self.azure.working {
                     ui.label(w);
@@ -353,6 +382,7 @@ impl App {
             format!("{} / {}{pending}", self.azure.form.container.trim(), self.azure.form.prefix.trim())
         };
         let what = match self.azure.select.counts() {
+            Some((chosen, all)) if self.azure.select.is_manual() => format!("Manual: {chosen} cajas elegidas de {all}"),
             Some((marked, all)) => format!("{marked} cajas marcadas de {all}"),
             None if self.azure.form.selection.new_boxes => "Incluye las cajas nuevas".to_string(),
             None => format!("{} cajas marcadas", self.azure.form.selection.marked.len()),
@@ -440,6 +470,7 @@ impl App {
                     }
                     if self.azure.connection_info.is_some() && ui.button("Borrar la guardada").clicked() {
                         self.azure_toggle(false);
+                        self.azure_cancel_manual();
                         let _ = cred::delete_azure();
                         self.azure.connection_info = connection_info();
                         self.azure.changing_key = false;
@@ -568,7 +599,41 @@ impl App {
             }
         });
         ui.add_space(4.0);
+        theme::card(ui, |ui| self.ui_azure_actions(ui, o));
+        ui.add_space(4.0);
         theme::card(ui, |ui| self.ui_azure_list(ui));
+    }
+
+    /// Subida manual en curso y comprobación de lo que de verdad hay en Azure.
+    fn ui_azure_actions(&mut self, ui: &mut egui::Ui, o: &Overview) {
+        if let Some(k) = o.manual_pending() {
+            ui.horizontal_wrapped(|ui| {
+                ui.label(theme::bold(format!("Subida manual en curso: {} cajas.", n(k as i64)), 14.0));
+                if ui.button("Cancelar subida manual").clicked() {
+                    self.azure_cancel_manual();
+                }
+            });
+        } else if !o.manual_result.is_empty() {
+            ui.weak(format!("Última subida manual, {}", o.manual_result));
+        }
+        ui.horizontal_wrapped(|ui| {
+            let busy = o.rechecking();
+            let ready = !busy && self.azure.connection_info.is_some() && !o.agent_differs();
+            if ui.add_enabled(ready, egui::Button::new("Volver a comprobar en Azure")).on_disabled_hover_text("Necesita la clave guardada y el agente en la misma versión que la aplicación.").clicked() {
+                let now = next_id(self.azure.form.recheck);
+                if self.azure_patch(|a| a.recheck = now) {
+                    self.toast = Some((true, "Comprobación pedida: el agente la hace en unos segundos.".into()));
+                }
+            }
+            if busy {
+                ui.spinner();
+                ui.weak("Comprobando lo que se daba por subido…");
+            } else if !o.recheck_result.is_empty() {
+                ui.weak(format!("Última, {}", o.recheck_result));
+            } else {
+                ui.weak("Si borraste algo en Azure, lo detecta y lo deja pendiente. No borra nada.");
+            }
+        });
     }
 
     fn ui_azure_list(&mut self, ui: &mut egui::Ui) {
@@ -654,6 +719,7 @@ impl App {
         }
         let mut answer = None;
         let (title, button) = match preview.ask {
+            Ask::Manual => ("Revisa antes de subir", "Subir ahora"),
             Ask::Enable => ("Revisa antes de encender", "Encender la subida"),
             Ask::Apply if self.azure.form.enabled => ("Revisa antes de subir", "Subir esta selección"),
             Ask::Apply => ("Revisa antes de guardar", "Guardar (sigue apagada)"),
@@ -663,7 +729,9 @@ impl App {
         let modal = egui::Modal::new(egui::Id::unique("azure_confirm")).frame(frame).show(ui.ctx(), |ui| {
             ui.set_width(560.0);
             ui.spacing_mut().item_spacing.y = 10.0;
-            let subtitle = if self.azure.form.enabled { "Nada cambia hasta que confirmes." } else { "La subida está apagada: todavía no se sube nada." };
+            let subtitle = if preview.ask == Ask::Manual {
+                "Se suben una sola vez las cajas elegidas. La automática queda como está."
+            } else if self.azure.form.enabled { "Nada cambia hasta que confirmes." } else { "La subida está apagada: todavía no se sube nada." };
             theme::title(ui, title, subtitle);
             ui.columns(3, |col| {
                 stat(&mut col[0], &n(preview.files as i64), "PDF que se subirán");
@@ -701,9 +769,22 @@ impl App {
         match answer {
             Answer::No => {}
             Answer::Folders => self.show_problems(ProblemView::Duplicates),
+            Answer::Yes if preview.ask == Ask::Manual => {
+                let confirmed = preview.cfg.fingerprint();
+                let saved = Config::load(&agent_config_path()).ok().map(|c| c.azure);
+                if saved.as_ref().is_none_or(|a| a.fingerprint() != confirmed) {
+                    self.toast = Some((false, "El destino o las opciones cambiaron mientras revisabas: vuelve a pulsar «Subir ahora».".into()));
+                    return;
+                }
+                let id = next_id(saved.map_or(0, |a| a.manual.id));
+                let manual = ManualUpload { id, boxes: preview.cfg.selection.marked.clone(), confirmed };
+                if self.azure_patch(|a| a.manual = manual.clone()) {
+                    self.toast = Some((true, "Subida manual pedida: el agente empieza en unos segundos.".into()));
+                }
+            }
             Answer::Yes => {
                 let enabled = preview.ask == Ask::Enable || self.azure.form.enabled;
-                self.azure.select.draft = preview.cfg.selection.clone();
+                self.azure.select.set_auto_draft(preview.cfg.selection.clone());
                 self.azure.select.invalidate();
                 self.azure.form = preview.cfg;
                 self.azure.form.enabled = enabled;
@@ -714,6 +795,11 @@ impl App {
             }
         }
     }
+}
+
+/// Número de un pedido al agente: la hora, y siempre mayor que el anterior aunque el reloj se atrase.
+fn next_id(previous: u64) -> u64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs()).max(previous + 1)
 }
 
 fn tone(s: BlobStatus) -> Tone {

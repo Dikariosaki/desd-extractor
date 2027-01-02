@@ -161,6 +161,42 @@ impl Store {
         Ok(self.blob_states()?.into_values().filter(|r| current.contains(&r.path)).collect())
     }
 
+    /// Cuándo toca el próximo reintento de lo que falló y aún no agotó `max_attempts`.
+    pub fn blob_next_retry(&self, max_attempts: u32) -> Result<Option<i64>> {
+        Ok(self.conn.query_row(
+            "SELECT MIN(next_try) FROM blob_state WHERE current = 1 AND status = 'ERROR' AND attempts < ?1",
+            params![max_attempts],
+            |r| r.get(0),
+        )?)
+    }
+
+    /// Corrige el estado sin devolver a los contadores un registro del historial.
+    pub fn blob_correct(&mut self, path: &str, status: BlobStatus, detail: &str) -> Result<()> {
+        self.conn.execute("UPDATE blob_state SET status = ?2, detail = ?3 WHERE path = ?1", params![path, status.code(), detail])?;
+        Ok(())
+    }
+
+    /// El blob ya no está en Azure: vuelve a quedar pendiente (y se anotará de nuevo en SQL al subirlo).
+    pub fn blob_lost(&mut self, path: &str) -> Result<()> {
+        self.conn.execute(
+            "UPDATE blob_state SET status = 'PENDIENTE', sql_status = '', detail = 'Ya no estaba en Azure', attempts = 0, next_try = 0 WHERE path = ?1",
+            params![path],
+        )?;
+        Ok(())
+    }
+
+    /// Vuelve a escribir en SQL el estado de todo lo subido (por si allí se cambió a mano).
+    pub fn blob_resync(&mut self) -> Result<()> {
+        self.conn.execute("UPDATE blob_state SET sql_status = ''", [])?;
+        Ok(())
+    }
+
+    /// Lo que falló se puede reintentar ya, contando de cero (lo pide una subida manual).
+    pub fn blob_retry_now(&mut self) -> Result<()> {
+        self.conn.execute("UPDATE blob_state SET next_try = 0, attempts = 0 WHERE status = 'ERROR'", [])?;
+        Ok(())
+    }
+
     pub fn set_meta(&self, key: &str, value: &str) -> Result<()> {
         self.conn.execute(
             "INSERT INTO meta(key, value) VALUES (?1, ?2) ON CONFLICT(key) DO UPDATE SET value = excluded.value",

@@ -378,11 +378,21 @@ impl crate::upload::UploadDb for SqlClient {
         })
     }
 
+    fn clear_blob_status(&mut self, ids: &[i64]) -> Result<()> {
+        for chunk in ids.chunks(500) {
+            let marks = (1..=chunk.len()).map(|i| format!("@P{i}")).collect::<Vec<_>>().join(",");
+            let sql = format!("UPDATE dbo.NAS_FILE SET BLOB_PATH = NULL, BLOB_STATUS = NULL, BLOB_UPLOADED_AT = NULL WHERE NAS_FILE_ID IN ({marks})");
+            let params: Vec<&dyn ToSql> = chunk.iter().map(|id| id as &dyn ToSql).collect();
+            self.tran_exec(sql, &params)?;
+        }
+        Ok(())
+    }
+
     fn set_blob_status(&mut self, rows: &[BlobMark]) -> Result<()> {
         for chunk in rows.chunks(500) {
             let sql = format!(
                 "UPDATE f SET BLOB_PATH = v.p, BLOB_STATUS = v.s,
-                        BLOB_UPLOADED_AT = CASE WHEN v.s = 'SUBIDO' THEN SYSUTCDATETIME() ELSE f.BLOB_UPLOADED_AT END
+                        BLOB_UPLOADED_AT = CASE WHEN v.s = 'SUBIDO' AND (f.BLOB_UPLOADED_AT IS NULL OR ISNULL(f.BLOB_PATH, '') <> v.p) THEN SYSUTCDATETIME() ELSE f.BLOB_UPLOADED_AT END
                  FROM dbo.NAS_FILE f
                  JOIN (VALUES {}) AS v(id, p, s) ON f.NAS_FILE_ID = v.id",
                 values_rows(chunk.len(), 3)

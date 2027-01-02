@@ -49,6 +49,9 @@ pub struct SelectUi {
     /// Última casilla pulsada, para marcar un tramo con Shift.
     last_click: Option<String>,
     filter: Filter,
+    /// `true`: se está eligiendo una subida a mano. `draft` es la selección a la vista y `other` la otra.
+    manual: bool,
+    other: Selection,
 }
 
 impl SelectUi {
@@ -62,6 +65,34 @@ impl SelectUi {
         self.data.as_ref().filter(|_| !self.rows.is_empty())?;
         let pys: Vec<&str> = self.rows.iter().filter_map(|r| r.pys.as_deref()).collect();
         Some((pys.iter().filter(|p| self.draft.includes(p)).count(), pys.len()))
+    }
+
+    pub fn is_manual(&self) -> bool {
+        self.manual
+    }
+
+    pub fn auto_draft(&self) -> &Selection {
+        if self.manual { &self.other } else { &self.draft }
+    }
+
+    fn auto_draft_mut(&mut self) -> &mut Selection {
+        if self.manual { &mut self.other } else { &mut self.draft }
+    }
+
+    pub fn set_auto_draft(&mut self, selection: Selection) {
+        *self.auto_draft_mut() = selection;
+    }
+
+    pub fn manual_draft(&self) -> &Selection {
+        if self.manual { &self.draft } else { &self.other }
+    }
+
+    fn set_manual(&mut self, manual: bool) {
+        if manual != self.manual {
+            std::mem::swap(&mut self.draft, &mut self.other);
+            self.manual = manual;
+            self.last_click = None;
+        }
     }
 
     pub fn invalidate(&mut self) {
@@ -122,7 +153,9 @@ impl App {
         check_duplicates(&mut planned, &store.as_ref().and_then(|s| s.duplicate_copies().ok()).unwrap_or_default(), dup);
         let states = store.and_then(|s| s.blob_states().ok()).unwrap_or_default();
         sel.rows = box_rows(&planned, &states, &self.azure.form.container, dup);
-        sel.draft.pin(&self.azure.form.selection, sel.rows.iter().filter_map(|r| r.pys.as_deref()));
+        // Solo la selección automática parte de lo guardado: la manual empieza vacía.
+        let auto = if sel.manual { &mut sel.other } else { &mut sel.draft };
+        auto.pin(&self.azure.form.selection, sel.rows.iter().filter_map(|r| r.pys.as_deref()));
         sel.built = Some((Instant::now(), dup));
     }
 
@@ -145,20 +178,26 @@ impl App {
         // La barra de abajo se reserva primero para que la tabla use lo que quede.
         let mut apply = false;
         let mut discard = false;
+        let mut cancel = false;
+        let o = self.overview(ui);
+        let pending = o.manual_pending();
         {
+            let manual = self.azure.select.manual;
             let sel = &self.azure.select;
             let marked: Vec<&BoxRow> = sel.rows.iter().filter(|r| r.pys.as_deref().is_some_and(|p| sel.draft.includes(p))).collect();
             let (boxes, files, bytes) = (marked.len(), marked.iter().map(|r| r.files).sum::<usize>(), marked.iter().map(|r| r.bytes).sum::<u64>());
             let trouble = marked.iter().filter(|r| matches!(r.kind, RowKind::Held | RowKind::Problem)).count();
             let saved = &self.azure.form.selection;
-            let dirty = sel.data.is_some()
+            let dirty = !manual
+                && sel.data.is_some()
                 && (sel.draft.new_boxes != saved.new_boxes || sel.rows.iter().filter_map(|r| r.pys.as_deref()).any(|p| sel.draft.includes(p) != saved.includes(p)));
             let ready = sel.data.is_some() && self.azure.working.is_none();
             egui::Panel::bottom("azure_bar").frame(theme::card_frame().inner_margin(egui::Margin::symmetric(16, 8))).show_separator_line(false).show(ui, |ui| {
                 ui.horizontal(|ui| {
                     ui.vertical(|ui| {
                         ui.spacing_mut().item_spacing.y = 1.0;
-                        ui.label(theme::bold(format!("{} cajas marcadas · {} PDF · {}", n(boxes as i64), n(files as i64), size(bytes)), 15.0));
+                        let what = if manual { "elegidas" } else { "marcadas" };
+                        ui.label(theme::bold(format!("{} cajas {what} · {} PDF · {}", n(boxes as i64), n(files as i64), size(bytes)), 15.0));
                         let mut notes = Vec::new();
                         if trouble > 0 {
                             notes.push(if trouble == 1 { "1 caja marcada tiene algo que no se sube o que revisar.".to_string() } else { format!("{} cajas marcadas tienen algo que no se sube o que revisar.", n(trouble as i64)) });
@@ -166,20 +205,43 @@ impl App {
                         if dirty {
                             notes.push("Tienes cambios sin guardar.".to_string());
                         }
+                        if let Some(k) = pending.filter(|_| manual) {
+                            notes.push(format!("Subida manual en curso: {} cajas.", n(k as i64)));
+                        }
                         if !notes.is_empty() {
                             ui.label(RichText::new(notes.join(" · ")).size(12.5).color(p.amber));
                         }
                     });
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        apply = ui.add_enabled(ready, theme::primary("Revisar y guardar →")).clicked();
-                        discard = ui.add_enabled(dirty, egui::Button::new("Descartar").min_size(egui::vec2(0.0, 36.0))).clicked();
+                        let second = |text: &str| egui::Button::new(text.to_string()).min_size(egui::vec2(0.0, 36.0));
+                        if !manual {
+                            apply = ui.add_enabled(ready, theme::primary("Revisar y guardar →")).clicked();
+                            discard = ui.add_enabled(dirty, second("Descartar")).clicked();
+                        } else if pending.is_some() {
+                            cancel = ui.add(second("Cancelar subida manual")).clicked();
+                        } else {
+                            apply = ui.add_enabled(ready && boxes > 0 && !o.agent_differs(), theme::primary("Subir ahora →")).on_disabled_hover_text("Marca alguna caja. El agente tiene que estar en la misma versión que la aplicación.").clicked();
+                            discard = ui.add_enabled(boxes > 0, second("Limpiar")).clicked();
+                        }
                     });
                 });
             });
         }
 
+        ui.horizontal(|ui| {
+            let mut mode = self.azure.select.manual;
+            if theme::segmented(ui, &mut mode, &[(false, "Automática"), (true, "Manual: subir un rango")]) {
+                self.azure.select.set_manual(mode);
+            }
+            let hint = if mode { "Elige las cajas y súbelas una sola vez. No cambia la automática." } else { "Mientras esté encendida, el agente sube solo lo marcado." };
+            ui.add(egui::Label::new(RichText::new(hint).size(12.5).color(p.muted)).truncate());
+        });
+        let manual = self.azure.select.manual;
+
         // Interruptores: duplicadas (se guarda pasando por el simulacro) y cajas nuevas (parte del borrador).
         let has_data = self.azure.select.data.is_some();
+        // En ventana baja las tarjetas quedan en una línea (la explicación pasa al ratón) y la tabla cabe.
+        let short = ui.ctx().content_rect().height() < 700.0;
         ui.columns(2, |col| {
             theme::card(&mut col[0], |ui| {
                 ui.horizontal(|ui| {
@@ -196,10 +258,15 @@ impl App {
                         }
                     }
                     let detail = if dup { "Encendido: sube la copia con más PDF." } else { "Apagado: si una caja está en dos carpetas, no se sube." };
-                    switch_text(ui, "Subir cajas duplicadas", detail);
+                    switch_text(ui, "Subir cajas duplicadas", detail, short);
                 });
             });
             theme::card(&mut col[1], |ui| {
+                if manual {
+                    let last = if o.manual_result.is_empty() { "Todavía no has subido nada a mano." } else { &o.manual_result };
+                    switch_text(ui, "Última subida manual", last, short);
+                    return;
+                }
                 ui.horizontal(|ui| {
                     let on = self.azure.select.draft.new_boxes;
                     ui.add_enabled_ui(has_data, |ui| {
@@ -208,7 +275,7 @@ impl App {
                         }
                     });
                     let detail = if on { "Encendido: las que aparezcan después se suben solas." } else { "Apagado: solo suben las que marques aquí." };
-                    switch_text(ui, "Incluir las cajas nuevas", detail);
+                    switch_text(ui, "Incluir las cajas nuevas", detail, short);
                 });
             });
         });
@@ -309,7 +376,7 @@ impl App {
             let (rows, draft) = (&sel.rows, &sel.draft);
             TableBuilder::new(ui)
                 .id_salt("azure_boxes")
-                .min_scrolled_height(120.0)
+                .min_scrolled_height(60.0)
                 .cell_layout(egui::Layout::left_to_right(egui::Align::Center))
                 .column(Column::exact(30.0))
                 .column(Column::exact(96.0))
@@ -416,7 +483,10 @@ impl App {
             }
             sel.last_click = sel.rows[i].pys.clone();
         }
-        if discard {
+        if discard && manual {
+            sel.draft = Selection::default();
+            sel.last_click = None;
+        } else if discard {
             let saved = self.azure.form.selection.clone();
             sel.draft = saved.clone();
             sel.draft.pin(&saved, sel.rows.iter().filter_map(|r| r.pys.as_deref()));
@@ -431,16 +501,23 @@ impl App {
         }
         if apply {
             let cfg = self.azure.form.clone();
-            self.azure_dry_run(Ask::Apply, cfg);
+            self.azure_dry_run(if manual { Ask::Manual } else { Ask::Apply }, cfg);
+        }
+        if cancel {
+            self.azure_cancel_manual();
         }
     }
 }
 
 /// Título y explicación al lado de un interruptor.
-fn switch_text(ui: &mut egui::Ui, title: &str, detail: &str) {
+fn switch_text(ui: &mut egui::Ui, title: &str, detail: &str, short: bool) {
     ui.vertical(|ui| {
         ui.spacing_mut().item_spacing.y = 1.0;
-        ui.label(theme::bold(title, 14.0));
-        ui.add(egui::Label::new(RichText::new(detail).size(12.5).color(pal().muted)).wrap());
+        let label = ui.label(theme::bold(title, 14.0));
+        if short {
+            label.on_hover_text(detail);
+        } else {
+            ui.add(egui::Label::new(RichText::new(detail).size(12.5).color(pal().muted)).wrap());
+        }
     });
 }

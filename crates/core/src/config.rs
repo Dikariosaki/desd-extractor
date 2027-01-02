@@ -66,6 +66,30 @@ impl Default for UpdateConfig {
     }
 }
 
+/// Subida pedida a mano desde la aplicación: el agente la hace una sola vez, con estas cajas.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ManualUpload {
+    /// Momento (unix) del pedido.
+    pub id: u64,
+    /// Cajas PYS a 6 dígitos. Vacío = cancelada.
+    pub boxes: std::collections::BTreeSet<String>,
+    /// Destino y opciones que se confirmaron (`AzureConfig::fingerprint`): si cambian, no se sube.
+    pub confirmed: String,
+}
+
+impl AzureConfig {
+    /// Lo que decide a dónde va cada PDF y cuáles entran.
+    pub fn fingerprint(&self) -> String {
+        format!("{}|{}|{}|{}|{}", self.container.trim(), self.empresa_id.unwrap_or(0), self.prefix.trim_matches(['/', ' ']), self.upload_duplicates, self.settle_minutes)
+    }
+
+    /// La configuración con la que se hace la subida manual: solo sus cajas, sin importar la automática.
+    pub fn manual_job(&self) -> AzureConfig {
+        AzureConfig { selection: Selection { marked: self.manual.boxes.clone(), ..Default::default() }, ..self.clone() }
+    }
+}
+
 /// Subida de los PDFs a Azure Blob Storage. Apagada por defecto; la cadena de conexión no va aquí
 /// (se guarda en el Credential Manager, ver `cred`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -87,13 +111,17 @@ pub struct AzureConfig {
     pub max_file_mb: u64,
     /// Subir las cajas que están en más de una carpeta (gana la copia con más PDFs).
     pub upload_duplicates: bool,
+    /// Momento (unix) en que se pidió comprobar en Azure lo subido; el agente la hace una vez.
+    pub recheck: u64,
     /// Cajas PYS elegidas. Va al final: en TOML es una subtabla.
     pub selection: Selection,
+    /// Subida a mano pendiente o hecha (también subtabla).
+    pub manual: ManualUpload,
 }
 
 impl Default for AzureConfig {
     fn default() -> Self {
-        Self { enabled: false, container: "expedientes".into(), empresa_id: None, prefix: String::new(), settle_minutes: 30, concurrency: 4, max_file_mb: 1024, upload_duplicates: false, selection: Selection::default() }
+        Self { enabled: false, container: "expedientes".into(), empresa_id: None, prefix: String::new(), settle_minutes: 30, concurrency: 4, max_file_mb: 1024, upload_duplicates: false, recheck: 0, selection: Selection::default(), manual: ManualUpload::default() }
     }
 }
 

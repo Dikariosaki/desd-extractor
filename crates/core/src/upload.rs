@@ -21,6 +21,8 @@ pub trait UploadDb {
     /// `true` si `NAS_FILE` ya tiene las columnas `BLOB_*`.
     fn has_blob_columns(&mut self) -> Result<bool>;
     fn set_blob_status(&mut self, rows: &[BlobMark]) -> Result<()>;
+    /// Vacía las columnas `BLOB_*` de lo que ya no está en Azure.
+    fn clear_blob_status(&mut self, ids: &[i64]) -> Result<()>;
 }
 
 #[derive(Debug, Clone)]
@@ -66,6 +68,8 @@ pub struct PassReport {
     pub more: bool,
     /// Error que detuvo la pasada.
     pub fatal: Option<String>,
+    /// Algo pidió parar en mitad de la pasada: puede haber quedado sin subir.
+    pub stopped: bool,
 }
 
 pub fn plan_options(cfg: &AzureConfig, now: i64) -> PlanOptions {
@@ -240,6 +244,90 @@ fn sync_marks(store: &mut Store, connect: &dyn Fn() -> Result<Box<dyn UploadDb>>
     store.blob_mark_synced(&rows)
 }
 
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct VerifyReport {
+    pub checked: usize,
+    /// Ya no estaban en Azure: vuelven a quedar pendientes.
+    pub missing: usize,
+    /// Están, pero con otro tamaño.
+    pub different: usize,
+    /// Carpetas que Azure no dejó listar: de esas no se sabe.
+    pub unread: usize,
+}
+
+/// Compara con Azure lo que se daba por subido al contenedor actual. Lo que falte queda pendiente y se
+/// borran sus columnas `BLOB_*`; las del resto se vuelven a escribir. No sube, borra ni modifica ningún blob.
+pub fn verify_uploaded(
+    store: &mut Store,
+    connect: &dyn Fn() -> Result<Box<dyn UploadDb>>,
+    blobs: &dyn BlobStore,
+    container: &str,
+    only: Option<&std::collections::BTreeSet<String>>,
+    now: i64,
+    keep_going: &dyn Fn() -> bool,
+) -> Result<VerifyReport> {
+    let prefix = format!("{}/", container.trim());
+    let mut folders: BTreeMap<String, Vec<(BlobState, String)>> = BTreeMap::new();
+    for s in store.blob_states()?.into_values().filter(|s| s.status.in_azure()) {
+        let Some(blob) = s.target.strip_prefix(&prefix).map(str::to_string) else { continue };
+        let folder = blob.rsplit_once('/').map(|(f, _)| f.to_string()).unwrap_or_default();
+        // La carpeta termina en la caja PYS.
+        if only.is_some_and(|boxes| !boxes.contains(folder.rsplit('/').next().unwrap_or(""))) {
+            continue;
+        }
+        folders.entry(folder).or_default().push((s, blob));
+    }
+    let mut rep = VerifyReport::default();
+    let mut lost: Vec<BlobState> = Vec::new();
+    for (folder, items) in folders {
+        if !keep_going() {
+            return Err(anyhow!("interrumpida; se repite"));
+        }
+        let existing = match blobs.list(&folder) {
+            Ok(m) => m,
+            Err(BlobError::Fatal(m)) => return Err(anyhow!(m)),
+            Err(BlobError::Other(_)) => {
+                rep.unread += 1;
+                continue;
+            }
+        };
+        for (mut s, blob) in items {
+            rep.checked += 1;
+            match existing.get(&blob) {
+                None => lost.push(s),
+                // Aquí se guarda el tamaño de lo que hay en Azure, salvo en «diferente» (el del NAS).
+                Some(n) if *n == s.size => {
+                    if s.status == BlobStatus::Diferente {
+                        set_from_existing(&mut s, Some(*n), now);
+                        store.blob_correct(&s.path, s.status, &s.detail)?;
+                    }
+                }
+                Some(n) => {
+                    rep.different += 1;
+                    if s.status != BlobStatus::CambioDespues {
+                        set_from_existing(&mut s, Some(*n), now);
+                        store.blob_correct(&s.path, s.status, &s.detail)?;
+                    }
+                }
+            }
+        }
+    }
+    rep.missing = lost.len();
+    // Primero SQL: si falla, aquí no se olvida nada y la comprobación se repite entera.
+    if !lost.is_empty() {
+        let mut db = connect()?;
+        if db.has_blob_columns()? {
+            db.clear_blob_status(&lost.iter().map(|s| s.file_id).collect::<Vec<_>>())?;
+        }
+        for s in &lost {
+            store.blob_lost(&s.path)?;
+        }
+    }
+    store.blob_resync()?;
+    sync_marks(store, connect)?;
+    Ok(rep)
+}
+
 /// Las copias que el escaneo local conoce mandan sobre `NAS_FILE`: ahí la más nueva puede no estar aún.
 pub fn check_duplicates(planned: &mut [Planned], copies: &[DuplicateCopy], upload_duplicates: bool) {
     for p in planned.iter_mut().filter(|p| matches!(p.decision, Decision::Upload(_))) {
@@ -281,6 +369,17 @@ pub fn upload_planned(
     now: i64,
     keep_going: &(dyn Fn() -> bool + Sync),
 ) -> Result<PassReport> {
+    // Se recuerda cualquier «para», aunque luego deje de pedirlo.
+    let stopped = AtomicBool::new(false);
+    let original = keep_going;
+    let keep = || {
+        let go = original();
+        if !go {
+            stopped.store(true, Ordering::Relaxed);
+        }
+        go
+    };
+    let keep_going: &(dyn Fn() -> bool + Sync) = &keep;
     check_duplicates(&mut planned, &store.duplicate_copies()?, cfg.upload_duplicates);
     let previous = store.blob_states()?;
     let container = cfg.container.trim();
@@ -383,6 +482,8 @@ pub fn upload_planned(
                 match s.status {
                     BlobStatus::Subido => rep.uploaded += 1,
                     BlobStatus::Error => rep.failed += 1,
+                    // No se llegó a crear: sigue pendiente.
+                    BlobStatus::Pendiente => {}
                     _ => rep.existed += 1,
                 }
                 store.blob_save(&s)?;
@@ -392,6 +493,7 @@ pub fn upload_planned(
         })?;
     }
     sync_marks(store, connect)?;
+    rep.stopped = stopped.load(Ordering::Relaxed);
     Ok(rep)
 }
 
@@ -435,6 +537,7 @@ mod tests {
     struct DbData {
         files: Vec<NasFile>,
         marks: Vec<(i64, String)>,
+        cleared: Vec<i64>,
     }
 
     struct FakeDb(Rc<RefCell<DbData>>);
@@ -448,6 +551,10 @@ mod tests {
         }
         fn has_blob_columns(&mut self) -> Result<bool> {
             Ok(true)
+        }
+        fn clear_blob_status(&mut self, ids: &[i64]) -> Result<()> {
+            self.0.borrow_mut().cleared.extend_from_slice(ids);
+            Ok(())
         }
         fn set_blob_status(&mut self, rows: &[BlobMark]) -> Result<()> {
             self.0.borrow_mut().marks.extend(rows.iter().map(|r| (r.id, r.status.clone())));
@@ -510,7 +617,7 @@ mod tests {
             let store = Store::open(&dir.path().join("s.db")).unwrap();
             let files = names.iter().enumerate().map(|(i, (n, c))| disk_file(dir.path(), i as i64 + 1, n, c)).collect::<Vec<_>>();
             let later = files.iter().map(|f| f.mtime).max().unwrap_or(0) + 3600;
-            Self { _dir: dir, store, db: Rc::new(RefCell::new(DbData { files, marks: vec![] })), later }
+            Self { _dir: dir, store, db: Rc::new(RefCell::new(DbData { files, marks: vec![], cleared: vec![] })), later }
         }
         fn pass(&mut self, blobs: &FakeBlobs) -> PassReport {
             let db = self.db.clone();
@@ -570,5 +677,56 @@ mod tests {
         let connect = move || Ok(Box::new(FakeDb(db.clone())) as Box<dyn UploadDb>);
         let r = run_pass(&mut env.store, &connect, &blobs, &cfg(), env.later, &|| false).unwrap();
         assert_eq!((r.uploaded, blobs.blobs.lock().unwrap().len()), (0, 0));
+    }
+
+    #[test]
+    fn un_para_pasajero_queda_anotado_y_se_puede_repetir() {
+        let mut env = Env::new(&[("1.pdf", "%PDF-1 a %%EOF")]);
+        let blobs = FakeBlobs::default();
+        let db = env.db.clone();
+        let connect = move || Ok(Box::new(FakeDb(db.clone())) as Box<dyn UploadDb>);
+        // Solo la primera consulta dice «para»; las siguientes, no.
+        let asked = AtomicBool::new(false);
+        let once = || asked.swap(true, Ordering::Relaxed);
+        let r = run_pass(&mut env.store, &connect, &blobs, &cfg(), env.later, &once).unwrap();
+        assert!(r.stopped && r.existed == 0, "{r:?}");
+        assert!(!env.pass(&blobs).stopped);
+        assert_eq!(env.status_of("1.pdf"), BlobStatus::Subido);
+    }
+
+    #[test]
+    fn comprobar_detecta_lo_borrado_en_azure_y_lo_vuelve_a_subir() {
+        let mut env = Env::new(&[("1.pdf", "%PDF-1 a %%EOF"), ("2.pdf", "%PDF-1 bb %%EOF")]);
+        let blobs = FakeBlobs::default();
+        env.pass(&blobs);
+        blobs.blobs.lock().unwrap().remove("Emp/000123/1.pdf");
+        assert_eq!(env.pass(&blobs).uploaded, 0, "sin comprobar se sigue dando por subido");
+        let db = env.db.clone();
+        let connect = move || Ok(Box::new(FakeDb(db.clone())) as Box<dyn UploadDb>);
+        let r = verify_uploaded(&mut env.store, &connect, &blobs, &cfg().container, None, env.later, &|| true).unwrap();
+        assert_eq!(r, VerifyReport { checked: 2, missing: 1, ..Default::default() });
+        assert_eq!((env.status_of("1.pdf"), env.status_of("2.pdf")), (BlobStatus::Pendiente, BlobStatus::Subido));
+        assert_eq!(env.db.borrow().cleared, vec![1]);
+        // El que sigue allí se vuelve a anotar en SQL.
+        assert_eq!(env.db.borrow().marks.len(), 3);
+        assert_eq!(env.pass(&blobs).uploaded, 1);
+        assert_eq!(env.db.borrow().marks.last(), Some(&(1, "SUBIDO".to_string())));
+    }
+}
+
+#[cfg(test)]
+mod manual_tests {
+    use crate::config::{AzureConfig, ManualUpload};
+
+    #[test]
+    fn la_subida_manual_se_guarda_y_usa_solo_sus_cajas() {
+        let mut c = AzureConfig { recheck: 7, manual: ManualUpload { id: 5, boxes: ["000123".to_string()].into(), confirmed: "x".into() }, ..Default::default() };
+        c.selection.new_boxes = true;
+        let text = toml::to_string(&c).unwrap();
+        assert_eq!(toml::from_str::<AzureConfig>(&text).unwrap(), c);
+        let job = c.manual_job();
+        assert!(job.selection.includes("000123") && !job.selection.includes("000124"));
+        let moved = AzureConfig { prefix: "Otra".into(), ..c.clone() };
+        assert_ne!(moved.fingerprint(), c.fingerprint());
     }
 }
